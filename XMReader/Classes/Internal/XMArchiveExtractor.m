@@ -253,6 +253,7 @@ static BOOL XMArchiveExtractEntry(XMArchiveEntry *entry,
         if (error) *error = output.streamError ?: XMReaderMakeError(
             XMReaderErrorFileUnavailable, @"An extracted file could not be opened.", nil);
         [output close];
+        [[NSFileManager defaultManager] removeItemAtURL:entry.targetURL error:nil];
         return NO;
     }
 

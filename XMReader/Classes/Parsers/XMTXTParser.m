@@ -4,6 +4,10 @@
 #import "XMReaderUtilities.h"
 #import <CoreFoundation/CoreFoundation.h>
 
+static const NSUInteger XMTXTMaximumDecodedCharacters = 16 * 1024 * 1024;
+static const NSUInteger XMTXTMaximumChapterCount = 4096;
+static const NSUInteger XMTXTTargetChapterCharacters = 60000;
+
 static NSString *XMTXTDecode(NSData *data, NSString **encodingName) {
     const unsigned char *bytes = data.bytes;
     if (data.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
@@ -94,7 +98,13 @@ static NSString *XMTXTHTMLBody(NSString *content, NSString *title) {
                           error:(NSError **)error {
     NSDictionary *attributes =
         [[NSFileManager defaultManager] attributesOfItemAtPath:sourceURL.path error:error];
-    if (!attributes) return nil;
+    if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (error && attributes) {
+            *error = XMReaderMakeError(
+                XMReaderErrorFileUnavailable, @"The TXT source is not a regular file.", nil);
+        }
+        return nil;
+    }
     if ([attributes fileSize] > 64 * 1024 * 1024) {
         if (error) *error = XMReaderMakeError(
             XMReaderErrorResourceLimit, @"TXT files larger than 64 MB are rejected.", nil);
@@ -115,9 +125,18 @@ static NSString *XMTXTHTMLBody(NSString *content, NSString *title) {
         }
         return nil;
     }
+    if (text.length > XMTXTMaximumDecodedCharacters) {
+        if (error) {
+            *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit,
+                @"The decoded TXT text exceeds the 16-million-character safety limit.", nil);
+        }
+        return nil;
+    }
     text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
     text = [text stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
-    NSString *bookTitle = sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled";
+    NSString *bookTitle = XMReaderLimitedString(
+        sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
 
     NSString *pattern =
         @"(?mi)^[\\t ]{0,4}(?:第[0-9０-９零〇一二三四五六七八九十百千万两]{1,16}"
@@ -125,10 +144,83 @@ static NSString *XMTXTHTMLBody(NSString *content, NSString *title) {
     NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:pattern
                                                                                  options:0
                                                                                    error:nil];
-    NSArray<NSTextCheckingResult *> *matches =
-        [expression matchesInString:text options:0 range:NSMakeRange(0, text.length)];
+    NSMutableArray<NSTextCheckingResult *> *matches = [NSMutableArray array];
+    __block BOOL tooManyHeadings = NO;
+    [expression enumerateMatchesInString:text
+                                 options:0
+                                   range:NSMakeRange(0, text.length)
+                              usingBlock:^(NSTextCheckingResult *result,
+                                           NSMatchingFlags flags,
+                                           BOOL *stop) {
+        if (!result) return;
+        if (matches.count >= XMTXTMaximumChapterCount) {
+            tooManyHeadings = YES;
+            *stop = YES;
+            return;
+        }
+        [matches addObject:result];
+    }];
+    if (tooManyHeadings) {
+        if (error) {
+            *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The TXT document contains too many chapter headings.", nil);
+        }
+        return nil;
+    }
     NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    __block NSError *splitFailure = nil;
+    void (^appendSegment)(NSRange, NSString *) = ^(NSRange segmentRange, NSString *segmentTitle) {
+        if (splitFailure) return;
+        if (progress.cancelled) {
+            splitFailure = XMReaderMakeError(
+                XMReaderErrorCancelled, @"TXT import was cancelled.", nil);
+            return;
+        }
+        NSString *baseTitle = XMReaderLimitedString(segmentTitle, 1024);
+        if (segmentRange.length == 0) {
+            if (ranges.count >= XMTXTMaximumChapterCount) {
+                splitFailure = XMReaderMakeError(
+                    XMReaderErrorResourceLimit, @"The TXT document produced too many chapters.", nil);
+                return;
+            }
+            [ranges addObject:[NSValue valueWithRange:segmentRange]];
+            [titles addObject:baseTitle];
+            return;
+        }
+        NSUInteger location = segmentRange.location;
+        NSUInteger segmentEnd = NSMaxRange(segmentRange);
+        NSUInteger part = 0;
+        while (location < segmentEnd) {
+            if (ranges.count >= XMTXTMaximumChapterCount) {
+                splitFailure = XMReaderMakeError(
+                    XMReaderErrorResourceLimit, @"The TXT document produced too many chapters.", nil);
+                return;
+            }
+            NSUInteger length = MIN(XMTXTTargetChapterCharacters, segmentEnd - location);
+            NSRange safeRange = [text rangeOfComposedCharacterSequencesForRange:
+                NSMakeRange(location, length)];
+            if (safeRange.location < location) {
+                NSUInteger delta = location - safeRange.location;
+                safeRange.location = location;
+                safeRange.length -= MIN(delta, safeRange.length);
+            }
+            if (NSMaxRange(safeRange) > segmentEnd) {
+                safeRange.length = segmentEnd - safeRange.location;
+            }
+            if (safeRange.length == 0) {
+                splitFailure = XMReaderMakeError(
+                    XMReaderErrorInvalidDocument, @"The TXT chapter boundaries are invalid.", nil);
+                return;
+            }
+            [ranges addObject:[NSValue valueWithRange:safeRange]];
+            NSString *title = part == 0 ? baseTitle :
+                [NSString stringWithFormat:@"%@（续 %lu）", baseTitle, (unsigned long)part + 1];
+            [titles addObject:XMReaderLimitedString(title, 1024)];
+            location = NSMaxRange(safeRange);
+            part += 1;
+        }
+    };
 
     if (matches.count > 0) {
         if (matches.firstObject.range.location > 0) {
@@ -136,39 +228,32 @@ static NSString *XMTXTHTMLBody(NSString *content, NSString *title) {
             NSString *preface = [text substringWithRange:prefaceRange];
             if ([preface stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0) {
-                [ranges addObject:[NSValue valueWithRange:prefaceRange]];
-                [titles addObject:@"正文"];
+                appendSegment(prefaceRange, @"正文");
             }
         }
         [matches enumerateObjectsUsingBlock:^(NSTextCheckingResult *match, NSUInteger index, BOOL *stop) {
+            if (splitFailure) {
+                *stop = YES;
+                return;
+            }
             NSUInteger end = index + 1 < matches.count ? matches[index + 1].range.location : text.length;
             NSUInteger start = NSMaxRange(match.range);
             while (start < end &&
                    [NSCharacterSet.newlineCharacterSet characterIsMember:[text characterAtIndex:start]]) {
                 start += 1;
             }
-            [ranges addObject:[NSValue valueWithRange:NSMakeRange(start, end - start)]];
             NSString *title = [[text substringWithRange:match.range]
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            [titles addObject:title.length > 0 ? title : [NSString stringWithFormat:@"第 %lu 章",
-                                                          (unsigned long)index + 1]];
+            appendSegment(NSMakeRange(start, end - start),
+                          title.length > 0 ? title : [NSString stringWithFormat:@"第 %lu 章",
+                                                     (unsigned long)index + 1]);
         }];
     } else {
-        const NSUInteger targetLength = 60000;
-        NSUInteger location = 0;
-        while (location < text.length) {
-            NSUInteger length = MIN(targetLength, text.length - location);
-            NSRange safeRange = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(location, length)];
-            if (safeRange.location < location) {
-                NSUInteger delta = location - safeRange.location;
-                safeRange.location = location;
-                safeRange.length -= MIN(delta, safeRange.length);
-            }
-            [ranges addObject:[NSValue valueWithRange:safeRange]];
-            [titles addObject:ranges.count == 1 ? bookTitle :
-                [NSString stringWithFormat:@"第 %lu 部分", (unsigned long)ranges.count]];
-            location = NSMaxRange(safeRange);
-        }
+        if (text.length > 0) appendSegment(NSMakeRange(0, text.length), bookTitle);
+    }
+    if (splitFailure) {
+        if (error) *error = splitFailure;
+        return nil;
     }
 
     NSURL *chapterDirectory = [workDirectoryURL URLByAppendingPathComponent:@"txt" isDirectory:YES];

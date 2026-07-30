@@ -1,4 +1,5 @@
 #import "XMReaderConfiguration.h"
+#include <math.h>
 
 @implementation XMReaderConfiguration
 
@@ -17,6 +18,40 @@
         _remembersPosition = YES;
     }
     return self;
+}
+
+- (void)setFontName:(NSString *)fontName {
+    if (![fontName isKindOfClass:NSString.class]) {
+        _fontName = @"";
+        return;
+    }
+    _fontName = fontName.length > 256
+        ? [[fontName substringToIndex:256] copy] : [fontName copy];
+}
+
+- (void)setFontSize:(CGFloat)fontSize {
+    _fontSize = isfinite((double)fontSize) ? MIN(MAX(fontSize, 8.0), 72.0) : 18.0;
+}
+
+- (void)setLineHeightMultiple:(CGFloat)lineHeightMultiple {
+    _lineHeightMultiple = isfinite((double)lineHeightMultiple)
+        ? MIN(MAX(lineHeightMultiple, 0.8), 3.0) : 1.45;
+}
+
+- (void)setContentInsets:(UIEdgeInsets)contentInsets {
+    CGFloat values[] = {
+        contentInsets.top, contentInsets.left, contentInsets.bottom, contentInsets.right
+    };
+    for (NSUInteger index = 0; index < sizeof(values) / sizeof(values[0]); index++) {
+        if (!isfinite((double)values[index])) values[index] = 0;
+        values[index] = MIN(MAX(values[index], 0.0), 512.0);
+    }
+    _contentInsets = UIEdgeInsetsMake(values[0], values[1], values[2], values[3]);
+}
+
+- (void)setTheme:(XMReaderTheme)theme {
+    _theme = theme >= XMReaderThemePaper && theme <= XMReaderThemeNight
+        ? theme : XMReaderThemePaper;
 }
 
 - (UIColor *)backgroundColor {

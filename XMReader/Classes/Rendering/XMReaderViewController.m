@@ -17,7 +17,8 @@
 @property (nonatomic, strong, readwrite) XMBook *book;
 @property (nonatomic, strong, readwrite) XMReaderConfiguration *configuration;
 @property (nonatomic, strong) UIPageViewController *pageViewController;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, XMTextLayout *> *layoutCache;
+@property (nonatomic, strong) NSCache<NSNumber *, XMTextLayout *> *layoutCache;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *chromeButtons;
 @property (nonatomic, assign) CGSize paginationSize;
 @property (nonatomic, assign) NSUInteger currentChapterIndex;
 @property (nonatomic, assign) NSUInteger currentTextPageIndex;
@@ -44,7 +45,10 @@
     if (self) {
         _book = book;
         _configuration = [configuration copy];
-        _layoutCache = [NSMutableDictionary dictionary];
+        _layoutCache = [[NSCache alloc] init];
+        _layoutCache.countLimit = 3;
+        _layoutCache.totalCostLimit = 20000;
+        _chromeButtons = [NSMutableArray array];
         _currentChapterIndex = 0;
         _currentTextPageIndex = 0;
         _currentPDFPageIndex = 0;
@@ -143,6 +147,7 @@
     [button setTitleColor:self.configuration.textColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.chromeButtons addObject:button];
     return button;
 }
 
@@ -218,6 +223,7 @@
         [bottomStack.topAnchor constraintEqualToAnchor:self.bottomBar.topAnchor constant:7],
         [bottomStack.heightAnchor constraintEqualToConstant:44],
     ]];
+    [self updateChromeAppearance];
     [self updateChrome];
 }
 
@@ -226,14 +232,18 @@
 - (XMTextLayout *)layoutForChapterIndex:(NSUInteger)chapterIndex {
     if (chapterIndex >= self.book.chapters.count) return nil;
     NSNumber *key = @(chapterIndex);
-    XMTextLayout *layout = self.layoutCache[key];
+    XMTextLayout *layout = [self.layoutCache objectForKey:key];
     if (layout) return layout;
     NSError *error = nil;
     layout = [XMTextLayout layoutForChapter:self.book.chapters[chapterIndex]
                                    pageSize:self.paginationSize
                               configuration:self.configuration
                                       error:&error];
-    if (layout) self.layoutCache[key] = layout;
+    if (layout) {
+        [self.layoutCache setObject:layout
+                             forKey:key
+                               cost:MIN(layout.pageFrames.count, (NSUInteger)NSIntegerMax)];
+    }
     return layout;
 }
 
@@ -338,11 +348,14 @@
                                               characterLocation:0
                                                    PDFPageIndex:self.currentPDFPageIndex];
     }
-    XMTextLayout *layout = self.layoutCache[@(self.currentChapterIndex)];
-    NSUInteger location = self.currentTextPageIndex < layout.pageRanges.count
-        ? layout.pageRanges[self.currentTextPageIndex].rangeValue.location : 0;
+    XMTextPageViewController *page =
+        (XMTextPageViewController *)self.pageViewController.viewControllers.firstObject;
+    NSUInteger chapterIndex = [page isKindOfClass:XMTextPageViewController.class]
+        ? page.chapterIndex : self.currentChapterIndex;
+    NSUInteger location = [page isKindOfClass:XMTextPageViewController.class]
+        ? page.characterRange.location : 0;
     return [[XMReadingPosition alloc] initWithBookIdentifier:self.book.identifier
-                                               chapterIndex:self.currentChapterIndex
+                                               chapterIndex:chapterIndex
                                           characterLocation:location
                                                PDFPageIndex:0];
 }
@@ -423,7 +436,10 @@
                                    (unsigned long)self.currentPDFPageIndex + 1,
                                    (unsigned long)count];
     } else {
-        XMTextLayout *layout = self.layoutCache[@(self.currentChapterIndex)];
+        XMTextLayout *layout = [self.layoutCache objectForKey:@(self.currentChapterIndex)];
+        if (!layout && self.paginationSize.width >= 40 && self.paginationSize.height >= 40) {
+            layout = [self layoutForChapterIndex:self.currentChapterIndex];
+        }
         NSUInteger pages = MAX(layout.pageFrames.count, 1);
         double chapterFraction = (double)self.currentTextPageIndex / (double)pages;
         self.progressSlider.value =
@@ -513,14 +529,28 @@
 - (void)repaginatePreservingPosition {
     XMReadingPosition *position = self.readingPosition;
     [self.layoutCache removeAllObjects];
-    self.view.backgroundColor = self.configuration.backgroundColor;
-    self.topBar.backgroundColor = [self.configuration.backgroundColor colorWithAlphaComponent:0.96];
-    self.bottomBar.backgroundColor = [self.configuration.backgroundColor colorWithAlphaComponent:0.96];
+    [self updateChromeAppearance];
     if (self.book.format == XMDocumentFormatPDF) {
         self.PDFView.backgroundColor = self.configuration.backgroundColor;
         [self updateChrome];
     } else {
         [self displayTextPosition:position animated:NO];
+    }
+}
+
+- (void)updateChromeAppearance {
+    UIColor *backgroundColor = self.configuration.backgroundColor;
+    UIColor *textColor = self.configuration.textColor;
+    UIColor *secondaryTextColor = self.configuration.secondaryTextColor;
+    self.view.backgroundColor = backgroundColor;
+    self.topBar.backgroundColor = [backgroundColor colorWithAlphaComponent:0.96];
+    self.bottomBar.backgroundColor = [backgroundColor colorWithAlphaComponent:0.96];
+    self.titleLabel.textColor = textColor;
+    self.progressLabel.textColor = secondaryTextColor;
+    self.progressSlider.minimumTrackTintColor = textColor;
+    self.progressSlider.maximumTrackTintColor = secondaryTextColor;
+    for (UIButton *button in self.chromeButtons) {
+        [button setTitleColor:textColor forState:UIControlStateNormal];
     }
 }
 

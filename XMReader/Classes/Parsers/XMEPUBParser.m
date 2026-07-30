@@ -6,16 +6,53 @@
 #import "XMXMLNode.h"
 #import <DTFoundation/DTHTMLParser.h>
 
+static const NSUInteger XMEPUBMaximumNavigationEntries = 4096;
+static const NSUInteger XMEPUBMaximumSpineItems = 4096;
+static const NSUInteger XMEPUBMaximumManifestItems = 20000;
+static const NSUInteger XMEPUBMaximumReferenceCharacters = 8192;
+
 static NSURL *XMEPUBResolvedURL(NSURL *rootURL, NSURL *baseDirectoryURL, NSString *reference) {
+    if (reference.length == 0 || reference.length > XMEPUBMaximumReferenceCharacters) return nil;
     NSString *withoutFragment = [[reference componentsSeparatedByString:@"#"] firstObject];
     if (withoutFragment.length == 0) return nil;
-    NSURL *candidate = [NSURL URLWithString:withoutFragment relativeToURL:baseDirectoryURL].absoluteURL.URLByStandardizingPath;
-    NSURL *root = rootURL.URLByStandardizingPath;
+    NSURL *candidate = [NSURL URLWithString:withoutFragment
+                              relativeToURL:baseDirectoryURL]
+        .absoluteURL.URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    NSURL *root = rootURL.URLByStandardizingPath.URLByResolvingSymlinksInPath;
     NSString *rootPrefix = [root.path stringByAppendingString:@"/"];
-    if (!candidate.isFileURL || (![candidate.path hasPrefix:rootPrefix] && ![candidate.path isEqualToString:root.path])) {
+    if (!candidate.isFileURL ||
+        (candidate.host.length > 0 &&
+         ![candidate.host.lowercaseString isEqualToString:@"localhost"]) ||
+        (![candidate.path hasPrefix:rootPrefix] &&
+         ![candidate.path isEqualToString:root.path])) {
         return nil;
     }
     return candidate;
+}
+
+static NSData *XMEPUBReadData(NSURL *URL,
+                              NSUInteger maximumBytes,
+                              BOOL required,
+                              NSError **error) {
+    NSError *attributesError = nil;
+    NSDictionary *attributes =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:URL.path error:&attributesError];
+    if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (error && (required || attributes)) {
+            *error = XMReaderMakeError(
+                XMReaderErrorInvalidDocument, @"A required EPUB package part is missing.",
+                attributesError);
+        }
+        return nil;
+    }
+    if ([attributes fileSize] > maximumBytes) {
+        if (error) {
+            *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"An EPUB package part exceeds its safety limit.", nil);
+        }
+        return nil;
+    }
+    return [NSData dataWithContentsOfURL:URL options:NSDataReadingMappedIfSafe error:error];
 }
 
 static BOOL XMEPUBTokenListContains(NSString *list, NSString *token) {
@@ -30,6 +67,9 @@ static BOOL XMEPUBTokenListContains(NSString *list, NSString *token) {
 @property (nonatomic, strong) NSMutableString *currentTitle;
 @property (nonatomic, assign) NSUInteger depth;
 @property (nonatomic, assign) NSUInteger TOCNavigationDepth;
+@property (nonatomic, assign) NSUInteger elementCount;
+@property (nonatomic, assign) NSUInteger characterCount;
+@property (nonatomic, strong) NSError *collectionError;
 @end
 
 @implementation XMEPUBNavCollector
@@ -45,6 +85,17 @@ static BOOL XMEPUBTokenListContains(NSString *list, NSString *token) {
 didStartElement:(NSString *)elementName
     attributes:(NSDictionary *)attributeDict {
     self.depth += 1;
+    self.elementCount += 1;
+    for (NSString *key in attributeDict) {
+        self.characterCount += key.length + [attributeDict[key] length];
+    }
+    if (self.depth > 256 || self.elementCount > 100000 ||
+        attributeDict.count > 1024 || self.characterCount > 4 * 1024 * 1024) {
+        self.collectionError = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The EPUB navigation document exceeds safety limits.", nil);
+        [parser abortParsing];
+        return;
+    }
     NSString *element = elementName.lowercaseString;
     if ([element isEqualToString:@"nav"]) {
         NSString *type = attributeDict[@"epub:type"] ?: attributeDict[@"type"];
@@ -56,11 +107,27 @@ didStartElement:(NSString *)elementName
     }
     if (self.TOCNavigationDepth > 0 && [element isEqualToString:@"a"] &&
         [attributeDict[@"href"] length] > 0) {
+        if ([attributeDict[@"href"] length] > XMEPUBMaximumReferenceCharacters) {
+            self.collectionError = XMReaderMakeError(
+                XMReaderErrorResourceLimit,
+                @"An EPUB navigation reference exceeds its safety limit.", nil);
+            [parser abortParsing];
+            return;
+        }
         self.currentReference = attributeDict[@"href"];
         [self.currentTitle setString:@""];
     }
 }
 - (void)parser:(DTHTMLParser *)parser foundCharacters:(NSString *)string {
+    self.characterCount += string.length;
+    if (self.characterCount > 4 * 1024 * 1024 ||
+        (self.currentReference &&
+         string.length > 4096 - MIN(self.currentTitle.length, (NSUInteger)4096))) {
+        self.collectionError = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The EPUB navigation text exceeds safety limits.", nil);
+        [parser abortParsing];
+        return;
+    }
     if (self.currentReference) [self.currentTitle appendString:string];
 }
 - (void)parser:(DTHTMLParser *)parser didEndElement:(NSString *)elementName {
@@ -68,7 +135,18 @@ didStartElement:(NSString *)elementName
     if ([element isEqualToString:@"a"] && self.currentReference) {
         NSString *title = [self.currentTitle
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (title.length > 0) self.titlesByReference[self.currentReference] = title;
+        if (title.length > 0) {
+            if (!self.titlesByReference[self.currentReference] &&
+                self.titlesByReference.count >= XMEPUBMaximumNavigationEntries) {
+                self.collectionError = XMReaderMakeError(
+                    XMReaderErrorResourceLimit,
+                    @"The EPUB navigation document contains too many entries.", nil);
+                [parser abortParsing];
+                return;
+            }
+            self.titlesByReference[self.currentReference] =
+                XMReaderLimitedString(title, 1024);
+        }
         self.currentReference = nil;
     }
     if (self.depth == self.TOCNavigationDepth) self.TOCNavigationDepth = 0;
@@ -99,16 +177,22 @@ didStartElement:(NSString *)elementName
     }
 
     NSURL *encryptionURL = [expandedURL URLByAppendingPathComponent:@"META-INF/encryption.xml"];
-    NSData *encryptionData = [NSData dataWithContentsOfURL:encryptionURL];
+    NSData *encryptionData = XMEPUBReadData(encryptionURL, 4 * 1024 * 1024, NO, error);
+    if ([[NSFileManager defaultManager] fileExistsAtPath:encryptionURL.path] &&
+        !encryptionData) {
+        return nil;
+    }
     if (encryptionData.length > 0) {
         XMXMLDocument *encryption = [XMXMLDocument documentWithData:encryptionData error:error];
         if (!encryption) return nil;
         NSSet *fontAlgorithms = [NSSet setWithObjects:
             @"http://www.idpf.org/2008/embedding",
             @"http://ns.adobe.com/pdf/enc#RC", nil];
-        for (XMXMLNode *method in [encryption.root descendantsNamed:@"encryptionmethod"]) {
+        for (XMXMLNode *encryptedData in [encryption.root descendantsNamed:@"encrypteddata"]) {
+            XMXMLNode *method =
+                [[encryptedData descendantsNamed:@"encryptionmethod"] firstObject];
             NSString *algorithm = method.attributes[@"algorithm"];
-            if (algorithm.length > 0 && ![fontAlgorithms containsObject:algorithm]) {
+            if (algorithm.length == 0 || ![fontAlgorithms containsObject:algorithm]) {
                 if (error) {
                     *error = XMReaderMakeError(XMReaderErrorEncryptedDocument,
                                                @"Encrypted EPUB content is not supported.", nil);
@@ -119,41 +203,75 @@ didStartElement:(NSString *)elementName
     }
 
     NSURL *containerURL = [expandedURL URLByAppendingPathComponent:@"META-INF/container.xml"];
-    NSData *containerData = [NSData dataWithContentsOfURL:containerURL options:0 error:error];
+    NSData *containerData = XMEPUBReadData(containerURL, 4 * 1024 * 1024, YES, error);
     if (!containerData) return nil;
     XMXMLDocument *container = [XMXMLDocument documentWithData:containerData error:error];
     XMXMLNode *rootFile = [[container.root descendantsNamed:@"rootfile"] firstObject];
     NSString *packagePath = rootFile.attributes[@"full-path"] ?: rootFile.attributes[@"fullpath"];
+    if (packagePath.length > XMEPUBMaximumReferenceCharacters) packagePath = nil;
     NSURL *packageURL = XMReaderSafeChildURL(expandedURL, packagePath);
     if (!packageURL) {
         if (error) *error = XMReaderMakeError(XMReaderErrorInvalidDocument,
                                                @"EPUB container.xml has no valid package path.", nil);
         return nil;
     }
-    NSData *packageData = [NSData dataWithContentsOfURL:packageURL options:0 error:error];
+    NSData *packageData = XMEPUBReadData(packageURL, 16 * 1024 * 1024, YES, error);
     if (!packageData) return nil;
     XMXMLDocument *package = [XMXMLDocument documentWithData:packageData error:error];
     if (!package) return nil;
 
     XMXMLNode *metadataNode = [[package.root descendantsNamed:@"metadata"] firstObject];
-    NSString *title = [[metadataNode descendantsNamed:@"title"] firstObject].text;
-    if (title.length == 0) title = sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled";
+    NSString *title = XMReaderLimitedString(
+        [[metadataNode descendantsNamed:@"title"] firstObject].text, 1024);
+    if (title.length == 0) {
+        title = XMReaderLimitedString(
+            sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
+    }
     NSMutableArray<NSString *> *authors = [NSMutableArray array];
     for (XMXMLNode *creator in [metadataNode descendantsNamed:@"creator"]) {
-        if (creator.text.length > 0) [authors addObject:creator.text];
+        if (authors.count >= 256) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The EPUB contains too many authors.", nil);
+            return nil;
+        }
+        NSString *author = XMReaderLimitedString(creator.text, 1024);
+        if (author.length > 0) [authors addObject:author];
     }
-    NSString *language = [[metadataNode descendantsNamed:@"language"] firstObject].text;
-    NSString *publisher = [[metadataNode descendantsNamed:@"publisher"] firstObject].text;
+    NSString *language = XMReaderLimitedString(
+        [[metadataNode descendantsNamed:@"language"] firstObject].text, 128);
+    NSString *publisher = XMReaderLimitedString(
+        [[metadataNode descendantsNamed:@"publisher"] firstObject].text, 1024);
 
     NSMutableDictionary<NSString *, NSDictionary *> *manifest = [NSMutableDictionary dictionary];
     for (XMXMLNode *item in [package.root descendantsNamed:@"item"]) {
+        if (progress.cancelled) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorCancelled, @"EPUB import was cancelled.", nil);
+            return nil;
+        }
         NSString *itemID = item.attributes[@"id"];
         NSString *href = item.attributes[@"href"];
+        NSString *mediaType =
+            item.attributes[@"media-type"] ?: item.attributes[@"mediatype"] ?: @"";
+        NSString *properties = item.attributes[@"properties"] ?: @"";
+        if (itemID.length > 1024 || href.length > XMEPUBMaximumReferenceCharacters ||
+            mediaType.length > 512 || properties.length > 1024) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"An EPUB manifest item exceeds its safety limit.", nil);
+            return nil;
+        }
         if (itemID.length > 0 && href.length > 0) {
+            if (manifest.count >= XMEPUBMaximumManifestItems || manifest[itemID]) {
+                if (error) *error = XMReaderMakeError(
+                    manifest[itemID] ? XMReaderErrorInvalidDocument : XMReaderErrorResourceLimit,
+                    manifest[itemID] ? @"The EPUB manifest contains duplicate IDs."
+                                     : @"The EPUB manifest contains too many items.", nil);
+                return nil;
+            }
             manifest[itemID] = @{
                 @"href": href,
-                @"mediaType": item.attributes[@"media-type"] ?: item.attributes[@"mediatype"] ?: @"",
-                @"properties": item.attributes[@"properties"] ?: @""
+                @"mediaType": mediaType,
+                @"properties": properties
             };
         }
     }
@@ -169,13 +287,22 @@ didStartElement:(NSString *)elementName
     }
     if (navItem) {
         NSURL *navURL = XMEPUBResolvedURL(expandedURL, packageDirectory, navItem[@"href"]);
-        NSData *navData = navURL ? [NSData dataWithContentsOfURL:navURL] : nil;
+        NSData *navData = navURL
+            ? XMEPUBReadData(navURL, 4 * 1024 * 1024, NO, error) : nil;
+        if (navURL && [[NSFileManager defaultManager] fileExistsAtPath:navURL.path] &&
+            !navData) {
+            return nil;
+        }
         if (navData.length > 0) {
             XMEPUBNavCollector *collector = [[XMEPUBNavCollector alloc] init];
             DTHTMLParser *navParser =
                 [[DTHTMLParser alloc] initWithData:navData encoding:0];
             navParser.delegate = collector;
             [navParser parse];
+            if (collector.collectionError) {
+                if (error) *error = collector.collectionError;
+                return nil;
+            }
             [collector.titlesByReference enumerateKeysAndObjectsUsingBlock:
                 ^(NSString *reference, NSString *navTitle, BOOL *stop) {
                     NSURL *target = XMEPUBResolvedURL(
@@ -197,15 +324,26 @@ didStartElement:(NSString *)elementName
     }
     if (ncxItem) {
         NSURL *ncxURL = XMEPUBResolvedURL(expandedURL, packageDirectory, ncxItem[@"href"]);
-        NSData *ncxData = ncxURL ? [NSData dataWithContentsOfURL:ncxURL] : nil;
+        NSData *ncxData = ncxURL
+            ? XMEPUBReadData(ncxURL, 4 * 1024 * 1024, NO, error) : nil;
+        if (ncxURL && [[NSFileManager defaultManager] fileExistsAtPath:ncxURL.path] &&
+            !ncxData) {
+            return nil;
+        }
         XMXMLDocument *ncx = [XMXMLDocument documentWithData:ncxData error:nil];
-        for (XMXMLNode *navPoint in [ncx.root descendantsNamed:@"navpoint"]) {
+        NSArray<XMXMLNode *> *navPoints = [ncx.root descendantsNamed:@"navpoint"];
+        if (navPoints.count > XMEPUBMaximumNavigationEntries) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The EPUB NCX contains too many entries.", nil);
+            return nil;
+        }
+        for (XMXMLNode *navPoint in navPoints) {
             XMXMLNode *content = [[navPoint descendantsNamed:@"content"] firstObject];
             XMXMLNode *label = [[navPoint descendantsNamed:@"text"] firstObject];
             NSURL *target = XMEPUBResolvedURL(expandedURL, ncxURL.URLByDeletingLastPathComponent,
                                              content.attributes[@"src"]);
             if (target.path.length > 0 && label.text.length > 0) {
-                titlesByPath[target.path] = label.text;
+                titlesByPath[target.path] = XMReaderLimitedString(label.text, 1024);
             }
         }
     }
@@ -213,7 +351,17 @@ didStartElement:(NSString *)elementName
     NSMutableArray<NSString *> *spineIDs = [NSMutableArray array];
     XMXMLNode *spine = [[package.root descendantsNamed:@"spine"] firstObject];
     for (XMXMLNode *itemRef in [spine childrenNamed:@"itemref"]) {
+        if (spineIDs.count >= XMEPUBMaximumSpineItems) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The EPUB spine contains too many items.", nil);
+            return nil;
+        }
         NSString *idRef = itemRef.attributes[@"idref"];
+        if (idRef.length > 1024) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"An EPUB spine reference exceeds its safety limit.", nil);
+            return nil;
+        }
         if (idRef.length > 0 && ![itemRef.attributes[@"linear"] isEqualToString:@"no"]) {
             [spineIDs addObject:idRef];
         }
@@ -227,6 +375,12 @@ didStartElement:(NSString *)elementName
     NSMutableArray<XMChapter *> *chapters = [NSMutableArray array];
     __block NSError *chapterError = nil;
     [spineIDs enumerateObjectsUsingBlock:^(NSString *itemID, NSUInteger index, BOOL *stop) {
+        if (progress.cancelled) {
+            chapterError = XMReaderMakeError(
+                XMReaderErrorCancelled, @"EPUB import was cancelled.", nil);
+            *stop = YES;
+            return;
+        }
         NSDictionary *item = manifest[itemID];
         NSString *mediaType = [item[@"mediaType"] lowercaseString];
         if (!item || ![mediaType containsString:@"html"]) {
@@ -252,6 +406,7 @@ didStartElement:(NSString *)elementName
         if (chapterTitle.length == 0) {
             chapterTitle = [NSString stringWithFormat:@"第 %lu 章", (unsigned long)index + 1];
         }
+        chapterTitle = XMReaderLimitedString(chapterTitle, 1024);
         XMChapter *chapter = [[XMChapter alloc]
             xm_initWithIdentifier:itemID
                             title:chapterTitle
@@ -284,7 +439,7 @@ didStartElement:(NSString *)elementName
         if (XMEPUBTokenListContains(item[@"properties"], @"cover-image") ||
             [itemID isEqualToString:coverID]) {
             NSURL *candidate = XMEPUBResolvedURL(expandedURL, packageDirectory, item[@"href"]);
-            if ([[NSFileManager defaultManager] fileExistsAtPath:candidate.path]) coverURL = candidate;
+            if (candidate && XMReaderFileIsSafeImageAtURL(candidate)) coverURL = candidate;
             break;
         }
     }

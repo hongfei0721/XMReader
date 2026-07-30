@@ -42,6 +42,12 @@ static BOOL XMMOBIValidateResourceBudget(MOBIData *mobi,
             return NO;
         }
         recordCount += 1;
+        if (record->size > 0 && !record->data) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorInvalidDocument,
+                @"The MOBI/AZW3 record table contains missing data.", nil);
+            return NO;
+        }
         if (recordCount > maximumRecordCount || record->size > maximumRecordBytes ||
             record->size > maximumRawRecordBytes - rawBytes) {
             if (error) *error = XMReaderMakeError(
@@ -253,29 +259,68 @@ static BOOL XMMOBIWritePart(MOBIPart *part,
                             NSURL **writtenURL,
                             NSError **error) {
     MOBIFileMeta metadata = mobi_get_filemeta_by_type(part->type);
-    NSString *extension = [NSString stringWithUTF8String:metadata.extension] ?: @"bin";
+    NSString *extension = metadata.extension
+        ? [NSString stringWithUTF8String:metadata.extension] : nil;
+    extension = extension ?: @"bin";
     if (extension.length == 0) extension = @"bin";
     NSString *fileName = [NSString stringWithFormat:@"%@%05zu.%@", prefix, part->uid, extension];
     NSURL *URL = [directoryURL URLByAppendingPathComponent:fileName];
-    NSData *data = [NSData dataWithBytes:part->data length:part->size];
+    NSData *data = part->size > 0
+        ? [NSData dataWithBytesNoCopy:part->data length:part->size freeWhenDone:NO]
+        : NSData.data;
     if (![data writeToURL:URL options:NSDataWritingAtomic error:error]) return NO;
     if (writtenURL) *writtenURL = URL;
     return YES;
 }
 
-static void XMMOBICollectNCXTitles(NSData *data,
-                                   NSURL *directoryURL,
-                                   NSMutableDictionary<NSString *, NSString *> *titlesByPath) {
-    XMXMLDocument *document = [XMXMLDocument documentWithData:data error:nil];
-    for (XMXMLNode *navPoint in [document.root descendantsNamed:@"navpoint"]) {
+static BOOL XMMOBICollectNCXTitles(NSData *data,
+                                  NSURL *directoryURL,
+                                  NSMutableDictionary<NSString *, NSString *> *titlesByPath,
+                                  NSError **error) {
+    if (data.length > 8 * 1024 * 1024) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The MOBI/AZW3 NCX exceeds its safety limit.", nil);
+        return NO;
+    }
+    NSError *parseError = nil;
+    XMXMLDocument *document = [XMXMLDocument documentWithData:data error:&parseError];
+    if (!document) {
+        if ([parseError.domain isEqualToString:XMReaderErrorDomain] &&
+            parseError.code == XMReaderErrorResourceLimit) {
+            if (error) *error = parseError;
+            return NO;
+        }
+        return YES; // NCX is optional; malformed navigation does not invalidate readable markup.
+    }
+    NSArray<XMXMLNode *> *navPoints = [document.root descendantsNamed:@"navpoint"];
+    if (navPoints.count > 4096) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The MOBI/AZW3 NCX contains too many entries.", nil);
+        return NO;
+    }
+    for (XMXMLNode *navPoint in navPoints) {
         NSString *source = [[navPoint descendantsNamed:@"content"] firstObject].attributes[@"src"];
         NSString *title = [[navPoint descendantsNamed:@"text"] firstObject].text;
         NSString *path = [[source componentsSeparatedByString:@"#"] firstObject];
+        if (path.length > 8192 || title.length > 4096) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"A MOBI/AZW3 NCX entry exceeds its safety limit.", nil);
+            return NO;
+        }
         if (path.length > 0 && title.length > 0) {
-            NSURL *URL = [NSURL URLWithString:path relativeToURL:directoryURL].absoluteURL.URLByStandardizingPath;
-            if (URL.path.length > 0) titlesByPath[URL.path] = title;
+            NSURL *URL = XMReaderSafeChildURL(directoryURL, path);
+            if (URL.path.length > 0) {
+                if (!titlesByPath[URL.path] && titlesByPath.count >= 4096) {
+                    if (error) *error = XMReaderMakeError(
+                        XMReaderErrorResourceLimit,
+                        @"The MOBI/AZW3 NCX contains too many unique targets.", nil);
+                    return NO;
+                }
+                titlesByPath[URL.path] = XMReaderLimitedString(title, 1024);
+            }
         }
     }
+    return YES;
 }
 
 @implementation XMMOBIParser
@@ -295,8 +340,15 @@ static void XMMOBICollectNCXTitles(NSData *data,
         return nil;
     }
     NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:sourceURL.path error:error];
+    if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (error && attributes) {
+            *error = XMReaderMakeError(
+                XMReaderErrorFileUnavailable,
+                @"The MOBI/AZW3 source is not a regular file.", nil);
+        }
+        return nil;
+    }
     unsigned long long sourceSize = [attributes fileSize];
-    if (!attributes) return nil;
     if (sourceSize > 64ULL * 1024ULL * 1024ULL) {
         if (error) *error = XMReaderMakeError(XMReaderErrorResourceLimit,
                                                @"MOBI/AZW3 files larger than 64 MB are rejected.", nil);
@@ -353,6 +405,12 @@ static void XMMOBICollectNCXTitles(NSData *data,
         mobi_free(mobi);
         return nil;
     }
+    if (progress.cancelled) {
+        mobi_free(mobi);
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorCancelled, @"MOBI/AZW3 import was cancelled.", nil);
+        return nil;
+    }
     MOBIRawml *rawml = mobi_init_rawml(mobi);
     if (!rawml) {
         mobi_free(mobi);
@@ -376,10 +434,16 @@ static void XMMOBICollectNCXTitles(NSData *data,
         mobi_free(mobi);
         return nil;
     }
-    NSString *title = XMMOBIString(mobi_meta_get_title(mobi));
-    NSString *author = XMMOBIString(mobi_meta_get_author(mobi));
-    NSString *language = XMMOBIString(mobi_meta_get_language(mobi));
-    if (title.length == 0) title = sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled";
+    NSString *title = XMReaderLimitedString(
+        XMMOBIString(mobi_meta_get_title(mobi)), 1024);
+    NSString *author = XMReaderLimitedString(
+        XMMOBIString(mobi_meta_get_author(mobi)), 1024);
+    NSString *language = XMReaderLimitedString(
+        XMMOBIString(mobi_meta_get_language(mobi)), 128);
+    if (title.length == 0) {
+        title = XMReaderLimitedString(
+            sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
+    }
 
     const NSUInteger maximumPartCount = 20000;
     const NSUInteger maximumPartBytes = 32 * 1024 * 1024;
@@ -413,6 +477,12 @@ static void XMMOBICollectNCXTitles(NSData *data,
         if (!XMMOBIWritePart(part, @"part", directoryURL, &URL, &writeError)) break;
         MOBIFileMeta metadata = mobi_get_filemeta_by_type(part->type);
         if (metadata.type == T_HTML) {
+            if (markupParts.count >= 4096) {
+                writeError = XMReaderMakeError(
+                    XMReaderErrorResourceLimit,
+                    @"The MOBI/AZW3 contains too many markup chapters.", nil);
+                break;
+            }
             [markupParts addObject:@{@"url": URL, @"uid": @(part->uid), @"size": @(part->size)}];
         }
     }
@@ -427,12 +497,19 @@ static void XMMOBICollectNCXTitles(NSData *data,
         NSURL *URL = nil;
         if (!XMMOBIWritePart(part, @"resource", directoryURL, &URL, &writeError)) break;
         if (part->type == T_NCX) {
-            XMMOBICollectNCXTitles([NSData dataWithBytes:part->data length:part->size],
-                                   directoryURL, titlesByPath);
+            NSData *NCXData = part->size > 0
+                ? [NSData dataWithBytesNoCopy:part->data
+                                      length:part->size
+                                freeWhenDone:NO]
+                : NSData.data;
+            if (!XMMOBICollectNCXTitles(
+                    NCXData, directoryURL, titlesByPath, &writeError)) {
+                break;
+            }
         }
         if (!coverURL && (part->type == T_JPG || part->type == T_PNG ||
                           part->type == T_GIF || part->type == T_BMP)) {
-            coverURL = URL;
+            if (XMReaderFileIsSafeImageAtURL(URL)) coverURL = URL;
         }
     }
     if (writeError) {
@@ -444,6 +521,11 @@ static void XMMOBICollectNCXTitles(NSData *data,
 
     NSMutableArray<XMChapter *> *chapters = [NSMutableArray array];
     for (NSDictionary *item in markupParts) {
+        if (progress.cancelled) {
+            writeError = XMReaderMakeError(
+                XMReaderErrorCancelled, @"MOBI/AZW3 import was cancelled.", nil);
+            break;
+        }
         if (!XMReaderSanitizeHTMLAtURL(item[@"url"], directoryURL, &writeError)) break;
     }
     if (writeError) {
@@ -461,6 +543,7 @@ static void XMMOBICollectNCXTitles(NSData *data,
             chapterTitle = markupParts.count == 1 ? title :
                 [NSString stringWithFormat:@"第 %lu 章", (unsigned long)index + 1];
         }
+        chapterTitle = XMReaderLimitedString(chapterTitle, 1024);
         [chapters addObject:[[XMChapter alloc]
             xm_initWithIdentifier:[NSString stringWithFormat:@"mobi-%@", item[@"uid"]]
                             title:chapterTitle

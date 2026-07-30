@@ -4,32 +4,80 @@
 #import "XMReaderUtilities.h"
 #import <PDFKit/PDFKit.h>
 
-static void XMPDFCollectOutline(PDFOutline *outline,
+static BOOL XMPDFCollectOutline(PDFOutline *outline,
                                 PDFDocument *document,
-                                NSUInteger level,
-                                NSMutableArray<XMChapter *> *chapters) {
-    for (NSUInteger index = 0; index < outline.numberOfChildren; index++) {
-        PDFOutline *child = [outline childAtIndex:index];
+                                NSProgress *progress,
+                                NSMutableArray<XMChapter *> *chapters,
+                                NSError **error) {
+    const NSUInteger maximumOutlineCount = 20000;
+    const NSUInteger maximumOutlineDepth = 256;
+    NSInteger rootChildCount = MAX((NSInteger)0, outline.numberOfChildren);
+    if ((NSUInteger)rootChildCount > maximumOutlineCount) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The PDF outline contains too many entries.", nil);
+        return NO;
+    }
+    NSMutableArray<NSDictionary *> *stack =
+        [NSMutableArray arrayWithCapacity:(NSUInteger)rootChildCount];
+    for (NSInteger index = rootChildCount; index > 0; index--) {
+        PDFOutline *child = [outline childAtIndex:index - 1];
+        if (child) [stack addObject:@{@"outline": child, @"level": @0}];
+    }
+    NSUInteger visitedCount = 0;
+    while (stack.count > 0) {
+        if (progress.cancelled) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorCancelled, @"PDF import was cancelled.", nil);
+            return NO;
+        }
+        NSDictionary *entry = stack.lastObject;
+        [stack removeLastObject];
+        PDFOutline *child = entry[@"outline"];
+        NSUInteger level = [entry[@"level"] unsignedIntegerValue];
+        visitedCount += 1;
+        if (visitedCount > maximumOutlineCount || level >= maximumOutlineDepth) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The PDF outline exceeds structural safety limits.", nil);
+            return NO;
+        }
         PDFDestination *destination = child.destination;
         if (!destination && [child.action isKindOfClass:PDFActionGoTo.class]) {
             destination = ((PDFActionGoTo *)child.action).destination;
         }
-        NSInteger pageIndex = destination.page ? [document indexForPage:destination.page] : NSNotFound;
+        NSUInteger pageIndex = destination.page
+            ? [document indexForPage:destination.page] : NSNotFound;
         if (pageIndex != NSNotFound) {
-            NSString *title = child.label.length > 0 ? child.label :
-                [NSString stringWithFormat:@"第 %ld 页", (long)pageIndex + 1];
+            NSString *title = XMReaderLimitedString(child.label, 1024);
+            if (title.length == 0) {
+                title = [NSString stringWithFormat:@"第 %lu 页", (unsigned long)pageIndex + 1];
+            }
             [chapters addObject:[[XMChapter alloc]
-                xm_initWithIdentifier:[NSString stringWithFormat:@"pdf-%ld-%lu",
-                                       (long)pageIndex, (unsigned long)chapters.count]
+                xm_initWithIdentifier:[NSString stringWithFormat:@"pdf-%lu-%lu",
+                                       (unsigned long)pageIndex,
+                                       (unsigned long)chapters.count]
                                 title:title
                           contentKind:XMChapterContentKindPDFPage
                            contentURL:nil
-                         PDFPageIndex:(NSUInteger)pageIndex
+                         PDFPageIndex:pageIndex
               estimatedCharacterCount:0
                          nestingLevel:level]];
         }
-        XMPDFCollectOutline(child, document, level + 1, chapters);
+        NSInteger childCount = MAX((NSInteger)0, child.numberOfChildren);
+        if (stack.count > maximumOutlineCount - visitedCount ||
+            (NSUInteger)childCount >
+                maximumOutlineCount - visitedCount - stack.count) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorResourceLimit, @"The PDF outline contains too many entries.", nil);
+            return NO;
+        }
+        for (NSInteger index = childCount; index > 0; index--) {
+            PDFOutline *descendant = [child childAtIndex:index - 1];
+            if (descendant) {
+                [stack addObject:@{@"outline": descendant, @"level": @(level + 1)}];
+            }
+        }
     }
+    return YES;
 }
 
 @implementation XMPDFParser
@@ -43,6 +91,25 @@ static void XMPDFCollectOutline(PDFOutline *outline,
                 workDirectoryURL:(NSURL *)workDirectoryURL
                        progress:(NSProgress *)progress
                           error:(NSError **)error {
+    if (progress.cancelled) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorCancelled, @"PDF import was cancelled.", nil);
+        return nil;
+    }
+    NSError *attributesError = nil;
+    NSDictionary *sourceAttributes =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:sourceURL.path
+                                                         error:&attributesError];
+    if (![sourceAttributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorFileUnavailable, @"The PDF source is not a regular file.", attributesError);
+        return nil;
+    }
+    if ([sourceAttributes fileSize] > 512ULL * 1024ULL * 1024ULL) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"PDF files larger than 512 MB are rejected.", nil);
+        return nil;
+    }
     PDFDocument *document = [[PDFDocument alloc] initWithURL:sourceURL];
     if (!document) {
         if (error) *error = XMReaderMakeError(XMReaderErrorInvalidDocument,
@@ -59,13 +126,22 @@ static void XMPDFCollectOutline(PDFOutline *outline,
                                                @"The PDF contains no pages.", nil);
         return nil;
     }
+    if (document.pageCount > 100000) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The PDF contains too many pages.", nil);
+        return nil;
+    }
     NSDictionary *attributes = document.documentAttributes ?: @{};
-    NSString *title = attributes[PDFDocumentTitleAttribute];
-    if (title.length == 0) title = sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled";
-    NSString *author = attributes[PDFDocumentAuthorAttribute];
+    NSString *title = XMReaderLimitedString(attributes[PDFDocumentTitleAttribute], 1024);
+    if (title.length == 0) {
+        title = XMReaderLimitedString(
+            sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
+    }
+    NSString *author = XMReaderLimitedString(attributes[PDFDocumentAuthorAttribute], 1024);
     NSMutableArray<XMChapter *> *chapters = [NSMutableArray array];
-    if (document.outlineRoot) {
-        XMPDFCollectOutline(document.outlineRoot, document, 0, chapters);
+    if (document.outlineRoot &&
+        !XMPDFCollectOutline(document.outlineRoot, document, progress, chapters, error)) {
+        return nil;
     }
     if (chapters.count == 0) {
         [chapters addObject:[[XMChapter alloc]
@@ -78,8 +154,8 @@ static void XMPDFCollectOutline(PDFOutline *outline,
                      nestingLevel:0]];
     }
     NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
-    NSString *subject = attributes[PDFDocumentSubjectAttribute];
-    NSString *creator = attributes[PDFDocumentCreatorAttribute];
+    NSString *subject = XMReaderLimitedString(attributes[PDFDocumentSubjectAttribute], 4096);
+    NSString *creator = XMReaderLimitedString(attributes[PDFDocumentCreatorAttribute], 1024);
     if (subject.length > 0) metadata[@"subject"] = subject;
     if (creator.length > 0) metadata[@"creator"] = creator;
     return [[XMBook alloc] xm_initWithIdentifier:identifier

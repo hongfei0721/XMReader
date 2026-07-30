@@ -1,5 +1,6 @@
 #import "XMReaderService.h"
 #import "XMBook.h"
+#import "XMChapter.h"
 #import "XMDocumentParser.h"
 #import "XMDOCXParser.h"
 #import "XMEPUBParser.h"
@@ -27,6 +28,87 @@ static unsigned long long XMReaderMaximumSourceBytes(NSString *extension) {
     }
     if ([extension isEqualToString:@"pdf"]) return 512ULL * 1024ULL * 1024ULL;
     return 0;
+}
+
+static BOOL XMReaderURLIsRegularFileInsideDirectory(NSURL *URL, NSURL *directoryURL) {
+    if (!URL.isFileURL || !directoryURL.isFileURL) return NO;
+    NSURL *directory = directoryURL.URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    NSURL *candidate = URL.URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    NSString *prefix = [directory.path stringByAppendingString:@"/"];
+    if (![candidate.path hasPrefix:prefix]) return NO;
+    NSDictionary *attributes =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:candidate.path error:nil];
+    return [attributes[NSFileType] isEqualToString:NSFileTypeRegular];
+}
+
+static BOOL XMReaderCachedBookIsValid(XMBook *book,
+                                      NSString *identifier,
+                                      NSURL *expectedSourceURL,
+                                      NSURL *documentDirectory) {
+    if (![book isKindOfClass:XMBook.class] ||
+        ![book.identifier isEqualToString:identifier] ||
+        book.title.length == 0 || book.title.length > 1024 ||
+        book.format < XMDocumentFormatEPUB || book.format > XMDocumentFormatAZW3 ||
+        !XMReaderURLIsRegularFileInsideDirectory(book.sourceURL, documentDirectory)) {
+        return NO;
+    }
+    NSString *sourcePath =
+        book.sourceURL.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
+    NSString *expectedPath =
+        expectedSourceURL.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
+    if (![sourcePath isEqualToString:expectedPath] || book.authors.count > 256 ||
+        book.metadata.count > 256) {
+        return NO;
+    }
+    for (NSString *author in book.authors) {
+        if (![author isKindOfClass:NSString.class] || author.length > 1024) return NO;
+    }
+    for (NSString *key in book.metadata) {
+        NSString *value = book.metadata[key];
+        if (![key isKindOfClass:NSString.class] ||
+            ![value isKindOfClass:NSString.class] ||
+            key.length == 0 || key.length > 256 || value.length > 8192) {
+            return NO;
+        }
+    }
+    if (book.coverURL &&
+        (!XMReaderURLIsRegularFileInsideDirectory(book.coverURL, documentDirectory) ||
+         !XMReaderFileIsSafeImageAtURL(book.coverURL))) {
+        return NO;
+    }
+
+    BOOL PDF = book.format == XMDocumentFormatPDF;
+    NSUInteger maximumChapterCount = PDF ? 20000 : 4096;
+    if (book.chapters.count == 0 || book.chapters.count > maximumChapterCount ||
+        (PDF && (book.pageCount == 0 || book.pageCount > 100000)) ||
+        (!PDF && book.pageCount != 0)) {
+        return NO;
+    }
+    for (XMChapter *chapter in book.chapters) {
+        if (![chapter isKindOfClass:XMChapter.class] ||
+            chapter.identifier.length == 0 || chapter.identifier.length > 1024 ||
+            chapter.title.length == 0 || chapter.title.length > 1024 ||
+            chapter.nestingLevel >= 256) {
+            return NO;
+        }
+        if (PDF) {
+            if (chapter.contentKind != XMChapterContentKindPDFPage ||
+                chapter.contentURL || chapter.PDFPageIndex >= book.pageCount) {
+                return NO;
+            }
+        } else {
+            if (chapter.contentKind != XMChapterContentKindHTML ||
+                !XMReaderURLIsRegularFileInsideDirectory(
+                    chapter.contentURL, documentDirectory) ||
+                chapter.estimatedCharacterCount > 32 * 1024 * 1024) {
+                return NO;
+            }
+            NSDictionary *attributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:chapter.contentURL.path error:nil];
+            if ([attributes fileSize] > 32 * 1024 * 1024) return NO;
+        }
+    }
+    return YES;
 }
 
 + (instancetype)sharedService {
@@ -102,7 +184,8 @@ static unsigned long long XMReaderMaximumSourceBytes(NSString *extension) {
         @autoreleasepool {
             NSError *error = nil;
             BOOL securityScope = [URL startAccessingSecurityScopedResource];
-            NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:URL.path error:&error];
+            NSDictionary *attributes =
+                [[NSFileManager defaultManager] attributesOfItemAtPath:URL.path error:&error];
             unsigned long long fileSize = [attributes fileSize];
             NSString *extension = URL.pathExtension.lowercaseString;
             unsigned long long maximumSourceBytes = XMReaderMaximumSourceBytes(extension);
@@ -119,10 +202,26 @@ static unsigned long long XMReaderMaximumSourceBytes(NSString *extension) {
                 });
                 return;
             }
-            progress.totalUnitCount = MAX((int64_t)fileSize * 2, 1000);
-            NSString *identifier = attributes ? XMReaderSHA256ForFile(URL, progress, &error) : nil;
-            if (!identifier || progress.cancelled) {
+
+            NSURL *cacheRootURL = [self cacheRootURL];
+            if (!XMReaderEnsureDirectory(cacheRootURL, &error)) {
                 if (securityScope) [URL stopAccessingSecurityScopedResource];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(nil, error);
+                });
+                return;
+            }
+            NSURL *incomingDirectory = [[cacheRootURL
+                URLByAppendingPathComponent:@"Incoming" isDirectory:YES]
+                URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+            NSURL *incomingURL = [incomingDirectory URLByAppendingPathComponent:
+                [@"source." stringByAppendingString:extension]];
+            progress.totalUnitCount = MAX((int64_t)fileSize * 2, 1000);
+            NSString *identifier = XMReaderCopyFileAndSHA256(
+                URL, incomingURL, maximumSourceBytes, progress, &error);
+            if (securityScope) [URL stopAccessingSecurityScopedResource];
+            if (!identifier || progress.cancelled) {
+                [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (completion) completion(nil, error ?: XMReaderMakeError(
                         XMReaderErrorCancelled, @"Document import was cancelled.", nil));
@@ -130,15 +229,34 @@ static unsigned long long XMReaderMaximumSourceBytes(NSString *extension) {
                 return;
             }
 
-            NSURL *documentDirectory = [[self cacheRootURL] URLByAppendingPathComponent:identifier
-                                                                            isDirectory:YES];
-            NSURL *archiveURL = [documentDirectory URLByAppendingPathComponent:@"book.archive"];
-            NSData *archiveData = [NSData dataWithContentsOfURL:archiveURL];
-            XMBook *cachedBook = archiveData
-                ? [NSKeyedUnarchiver unarchivedObjectOfClass:XMBook.class fromData:archiveData error:nil]
-                : nil;
-            if (cachedBook && [[NSFileManager defaultManager] fileExistsAtPath:cachedBook.sourceURL.path]) {
-                if (securityScope) [URL stopAccessingSecurityScopedResource];
+            NSURL *documentDirectory = [cacheRootURL URLByAppendingPathComponent:identifier
+                                                                      isDirectory:YES];
+            NSURL *stagedURL = [documentDirectory URLByAppendingPathComponent:
+                [@"source." stringByAppendingString:extension]];
+            // The archive filename is the cache schema. Bump it whenever prepared
+            // content or secure-decoding expectations change.
+            NSURL *archiveURL = [documentDirectory URLByAppendingPathComponent:@"book-v2.archive"];
+            NSDictionary *archiveAttributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:archiveURL.path error:nil];
+            NSData *archiveData =
+                [archiveAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
+                [archiveAttributes fileSize] <= 32 * 1024 * 1024
+                    ? [NSData dataWithContentsOfURL:archiveURL
+                                           options:NSDataReadingMappedIfSafe
+                                             error:nil]
+                    : nil;
+            XMBook *cachedBook = nil;
+            @try {
+                cachedBook = archiveData
+                    ? [NSKeyedUnarchiver unarchivedObjectOfClass:XMBook.class
+                                                        fromData:archiveData
+                                                           error:nil] : nil;
+            } @catch (__unused NSException *exception) {
+                cachedBook = nil;
+            }
+            if (XMReaderCachedBookIsValid(
+                    cachedBook, identifier, stagedURL, documentDirectory)) {
+                [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
                 progress.completedUnitCount = progress.totalUnitCount;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (completion) completion(cachedBook, nil);
@@ -146,25 +264,32 @@ static unsigned long long XMReaderMaximumSourceBytes(NSString *extension) {
                 return;
             }
 
+            if ([[NSFileManager defaultManager] fileExistsAtPath:documentDirectory.path] &&
+                ![[NSFileManager defaultManager] removeItemAtURL:documentDirectory error:&error]) {
+                [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(nil, error);
+                });
+                return;
+            }
             if (!XMReaderEnsureDirectory(documentDirectory, &error)) {
-                if (securityScope) [URL stopAccessingSecurityScopedResource];
+                [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (completion) completion(nil, error);
                 });
                 return;
             }
-            NSURL *stagedURL = [documentDirectory URLByAppendingPathComponent:
-                [@"source." stringByAppendingString:extension]];
-            [[NSFileManager defaultManager] removeItemAtURL:stagedURL error:nil];
-            if (![[NSFileManager defaultManager] copyItemAtURL:URL toURL:stagedURL error:&error]) {
-                if (securityScope) [URL stopAccessingSecurityScopedResource];
+            if (![[NSFileManager defaultManager] moveItemAtURL:incomingURL
+                                                          toURL:stagedURL
+                                                         error:&error]) {
+                [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
+                [[NSFileManager defaultManager] removeItemAtURL:documentDirectory error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (completion) completion(nil, error);
                 });
                 return;
             }
-            if (securityScope) [URL stopAccessingSecurityScopedResource];
-            progress.completedUnitCount += (int64_t)fileSize;
+            [[NSFileManager defaultManager] removeItemAtURL:incomingDirectory error:nil];
 
             id<XMDocumentParser> parser = [self parserForExtension:extension error:&error];
             XMBook *book = parser ? [parser parseDocumentAtURL:stagedURL

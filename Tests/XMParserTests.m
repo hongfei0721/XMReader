@@ -12,6 +12,7 @@
 #import "XMTextLayout.h"
 #import "XMTXTParser.h"
 #import "XMXMLNode.h"
+#include <math.h>
 
 @interface XMParserTests : XCTestCase
 @property (nonatomic, strong) NSURL *workDirectoryURL;
@@ -60,6 +61,69 @@
                                                     error:nil];
     XCTAssertTrue([preface containsString:@"&lt;必须转义&gt;"]);
     XCTAssertTrue([preface containsString:@"&amp; 保留"]);
+}
+
+- (void)testTXTRejectsExcessiveChapterHeadings {
+    NSMutableString *text = [NSMutableString string];
+    for (NSUInteger index = 0; index < 4097; index++) {
+        [text appendFormat:@"第%lu章\n内容\n", (unsigned long)index + 1];
+    }
+    NSURL *sourceURL =
+        [self.workDirectoryURL URLByAppendingPathComponent:@"too-many-headings.txt"];
+    XCTAssertTrue([text writeToURL:sourceURL atomically:YES
+                         encoding:NSUTF8StringEncoding error:nil]);
+    NSError *error = nil;
+    XMBook *book = [[[XMTXTParser alloc] init]
+        parseDocumentAtURL:sourceURL
+                identifier:@"txt-heading-limit"
+            workDirectoryURL:self.workDirectoryURL
+                   progress:self.progress
+                      error:&error];
+    XCTAssertNil(book);
+    XCTAssertEqual(error.code, XMReaderErrorResourceLimit);
+}
+
+- (void)testBoundedCopyHashesExactBytesAndRemovesPartialOutput {
+    NSData *sourceData = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+    NSURL *sourceURL = [self.workDirectoryURL URLByAppendingPathComponent:@"source.bin"];
+    NSURL *destinationURL =
+        [self.workDirectoryURL URLByAppendingPathComponent:@"copied/source.bin"];
+    XCTAssertTrue([sourceData writeToURL:sourceURL options:NSDataWritingAtomic error:nil]);
+
+    NSError *error = nil;
+    NSString *digest = XMReaderCopyFileAndSHA256(
+        sourceURL, destinationURL, sourceData.length, self.progress, &error);
+    XCTAssertNil(error);
+    XCTAssertEqualObjects(
+        digest, @"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    XCTAssertEqualObjects([NSData dataWithContentsOfURL:destinationURL], sourceData);
+
+    NSURL *limitedDestinationURL =
+        [self.workDirectoryURL URLByAppendingPathComponent:@"limited/source.bin"];
+    error = nil;
+    digest = XMReaderCopyFileAndSHA256(
+        sourceURL, limitedDestinationURL, sourceData.length - 1, self.progress, &error);
+    XCTAssertNil(digest);
+    XCTAssertEqual(error.code, XMReaderErrorResourceLimit);
+    XCTAssertFalse([[NSFileManager defaultManager]
+        fileExistsAtPath:limitedDestinationURL.path]);
+}
+
+- (void)testConfigurationClampsUntrustedValues {
+    XMReaderConfiguration *configuration = XMReaderConfiguration.defaultConfiguration;
+    configuration.fontSize = NAN;
+    XCTAssertEqualWithAccuracy(configuration.fontSize, 18.0, 0.001);
+    configuration.fontSize = -100;
+    XCTAssertEqualWithAccuracy(configuration.fontSize, 8.0, 0.001);
+    configuration.lineHeightMultiple = INFINITY;
+    XCTAssertEqualWithAccuracy(configuration.lineHeightMultiple, 1.45, 0.001);
+    configuration.contentInsets = UIEdgeInsetsMake(NAN, -1, 900, INFINITY);
+    XCTAssertEqualWithAccuracy(configuration.contentInsets.top, 0, 0.001);
+    XCTAssertEqualWithAccuracy(configuration.contentInsets.left, 0, 0.001);
+    XCTAssertEqualWithAccuracy(configuration.contentInsets.bottom, 512, 0.001);
+    XCTAssertEqualWithAccuracy(configuration.contentInsets.right, 0, 0.001);
+    configuration.theme = (XMReaderTheme)-1;
+    XCTAssertEqual(configuration.theme, XMReaderThemePaper);
 }
 
 - (void)testEPUBUsesSpineOrderAndNavigationTitles {
@@ -330,9 +394,13 @@
 
 - (void)testHTMLSanitizerRemovesActiveAndEscapingContent {
     NSURL *chapterURL = [self.workDirectoryURL URLByAppendingPathComponent:@"unsafe.xhtml"];
+    NSURL *vectorURL = [self.workDirectoryURL URLByAppendingPathComponent:@"unsafe.svg"];
+    XCTAssertTrue([@"<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>"
+        writeToURL:vectorURL atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     NSString *HTML =
         @"<html><body><script>alert(1)</script>"
          "<img src=\"file:///etc/passwd\" srcset=\"file:///etc/passwd 1x\" onerror=\"alert(2)\">"
+         "<img src=\"unsafe.svg\">"
          "<a href=\"javascript:alert(3)\" onclick=\"alert(4)\">link</a>"
          "<p style=\"background:url(file:///etc/passwd)\">safe text</p></body></html>";
     XCTAssertTrue([HTML writeToURL:chapterURL atomically:YES
@@ -349,6 +417,7 @@
     XCTAssertFalse([sanitized.lowercaseString containsString:@"srcset"]);
     XCTAssertFalse([sanitized.lowercaseString containsString:@"javascript:"]);
     XCTAssertFalse([sanitized containsString:@"file:///etc/passwd"]);
+    XCTAssertFalse([sanitized containsString:@"unsafe.svg"]);
 }
 
 - (void)testHTMLSanitizerRejectsStylesheetAmplification {

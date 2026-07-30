@@ -2,6 +2,30 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <DTFoundation/DTHTMLParser.h>
 #import <ImageIO/ImageIO.h>
+#include <math.h>
+
+static const NSUInteger XMReaderMaximumSanitizedHTMLCharacters = 32 * 1024 * 1024;
+
+static BOOL XMReaderHTMLEscapedCharacterCount(NSString *string,
+                                               NSUInteger maximumCount,
+                                               NSUInteger *escapedCount) {
+    NSUInteger count = 0;
+    for (NSUInteger index = 0; index < string.length; index++) {
+        NSUInteger encodedLength = 1;
+        switch ([string characterAtIndex:index]) {
+            case '&': encodedLength = 5; break;
+            case '<':
+            case '>': encodedLength = 4; break;
+            case '"': encodedLength = 6; break;
+            case '\'': encodedLength = 5; break;
+            default: break;
+        }
+        if (encodedLength > maximumCount - count) return NO;
+        count += encodedLength;
+    }
+    if (escapedCount) *escapedCount = count;
+    return YES;
+}
 
 NSError *XMReaderMakeError(XMReaderErrorCode code,
                            NSString *description,
@@ -74,41 +98,115 @@ BOOL XMReaderWriteHTML(NSString *body, NSString *title, NSURL *URL, NSError **er
     return [document writeToURL:URL atomically:YES encoding:NSUTF8StringEncoding error:error];
 }
 
-NSString *XMReaderSHA256ForFile(NSURL *URL, NSProgress *progress, NSError **error) {
-    NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:URL error:error];
-    if (!handle) {
+static BOOL XMReaderWriteBytes(NSOutputStream *stream,
+                               const unsigned char *bytes,
+                               NSUInteger length,
+                               NSError **error) {
+    NSUInteger offset = 0;
+    while (offset < length) {
+        NSInteger written = [stream write:bytes + offset maxLength:length - offset];
+        if (written <= 0) {
+            if (error) {
+                *error = XMReaderMakeError(
+                    XMReaderErrorFileUnavailable,
+                    @"The staged document could not be written.",
+                    stream.streamError);
+            }
+            return NO;
+        }
+        offset += (NSUInteger)written;
+    }
+    return YES;
+}
+
+NSString *XMReaderCopyFileAndSHA256(NSURL *sourceURL,
+                                    NSURL *destinationURL,
+                                    unsigned long long maximumBytes,
+                                    NSProgress *progress,
+                                    NSError **error) {
+    if (!sourceURL.isFileURL || !destinationURL.isFileURL || maximumBytes == 0) {
+        if (error) {
+            *error = XMReaderMakeError(
+                XMReaderErrorFileUnavailable, @"Document staging requires local file URLs.", nil);
+        }
         return nil;
     }
+    if (!XMReaderEnsureDirectory(destinationURL.URLByDeletingLastPathComponent, error)) {
+        return nil;
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+
+    NSFileHandle *input = [NSFileHandle fileHandleForReadingFromURL:sourceURL error:error];
+    if (!input) return nil;
+    NSOutputStream *output =
+        [NSOutputStream outputStreamToFileAtPath:destinationURL.path append:NO];
+    [output open];
+    if (output.streamStatus == NSStreamStatusError) {
+        [input closeFile];
+        if (error) {
+            *error = XMReaderMakeError(
+                XMReaderErrorFileUnavailable,
+                @"The staged document could not be opened.",
+                output.streamError);
+        }
+        [output close];
+        [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+        return nil;
+    }
+
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
+    unsigned long long copiedBytes = 0;
+    NSError *copyError = nil;
     @try {
         while (!progress.cancelled) {
             @autoreleasepool {
-                NSData *chunk = [handle readDataOfLength:1024 * 1024];
-                if (chunk.length == 0) {
+                NSData *chunk = [input readDataOfLength:1024 * 1024];
+                if (chunk.length == 0) break;
+                if ((unsigned long long)chunk.length > maximumBytes - copiedBytes) {
+                    copyError = XMReaderMakeError(
+                        XMReaderErrorResourceLimit,
+                        @"The document grew beyond its input-size limit while being copied.", nil);
                     break;
                 }
+                if (!XMReaderWriteBytes(output, chunk.bytes, chunk.length, &copyError)) break;
                 CC_SHA256_Update(&context, chunk.bytes, (CC_LONG)chunk.length);
+                copiedBytes += chunk.length;
                 progress.completedUnitCount += (int64_t)chunk.length;
             }
         }
     } @catch (NSException *exception) {
-        [handle closeFile];
-        if (error) {
-            *error = XMReaderMakeError(XMReaderErrorFileUnavailable, exception.reason, nil);
-        }
+        copyError = XMReaderMakeError(
+            XMReaderErrorFileUnavailable,
+            exception.reason ?: @"The document could not be staged.", nil);
+    }
+    [input closeFile];
+    [output close];
+
+    if (!copyError && progress.cancelled) {
+        copyError = XMReaderMakeError(
+            XMReaderErrorCancelled, @"Document import was cancelled.", nil);
+    }
+    NSDictionary *attributes = !copyError
+        ? [[NSFileManager defaultManager] attributesOfItemAtPath:destinationURL.path
+                                                           error:&copyError] : nil;
+    if (!copyError &&
+        (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
+         [attributes fileSize] != copiedBytes)) {
+        copyError = XMReaderMakeError(
+            XMReaderErrorFileUnavailable,
+            @"The staged document failed its size verification.", nil);
+    }
+    if (copyError) {
+        [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+        if (error) *error = copyError;
         return nil;
     }
-    [handle closeFile];
-    if (progress.cancelled) {
-        if (error) {
-            *error = XMReaderMakeError(XMReaderErrorCancelled, @"Document import was cancelled.", nil);
-        }
-        return nil;
-    }
+
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &context);
-    NSMutableString *result = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    NSMutableString *result =
+        [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
     for (NSUInteger index = 0; index < CC_SHA256_DIGEST_LENGTH; index++) {
         [result appendFormat:@"%02x", digest[index]];
     }
@@ -147,7 +245,11 @@ didStartElement:(NSString *)elementName
 }
 - (void)parser:(DTHTMLParser *)parser foundCharacters:(NSString *)string {
     if (self.currentElement.length > 0) {
-        [self.buffer appendString:string];
+        NSUInteger remaining = 4096 - MIN(self.buffer.length, (NSUInteger)4096);
+        if (remaining > 0) {
+            [self.buffer appendString:string.length <= remaining
+                ? string : [string substringToIndex:remaining]];
+        }
     }
 }
 - (void)parser:(DTHTMLParser *)parser didEndElement:(NSString *)elementName {
@@ -156,9 +258,10 @@ didStartElement:(NSString *)elementName
         NSString *trimmed = [self.buffer stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (trimmed.length > 0) {
             if ([name isEqualToString:@"title"]) {
-                self.documentTitle = trimmed;
+                self.documentTitle = XMReaderLimitedString(trimmed, 1024);
             } else {
-                self.heading = trimmed;
+                self.heading = XMReaderLimitedString(trimmed, 1024);
+                [parser abortParsing];
             }
         }
         self.currentElement = @"";
@@ -177,6 +280,23 @@ NSString *XMReaderFirstHTMLHeading(NSData *data) {
     return collector.heading.length > 0 ? collector.heading : collector.documentTitle;
 }
 
+NSString *XMReaderLimitedString(NSString *string, NSUInteger maximumLength) {
+    if (![string isKindOfClass:NSString.class] || maximumLength == 0) return @"";
+    NSString *trimmed = [string
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length <= maximumLength) return trimmed;
+    NSUInteger end = maximumLength;
+    if (end > 0 && end < trimmed.length) {
+        unichar previous = [trimmed characterAtIndex:end - 1];
+        unichar next = [trimmed characterAtIndex:end];
+        if (CFStringIsSurrogateHighCharacter(previous) &&
+            CFStringIsSurrogateLowCharacter(next)) {
+            end -= 1;
+        }
+    }
+    return [trimmed substringToIndex:end];
+}
+
 NSString *XMReaderHexColor(UIColor *color) {
     CGFloat red = 0, green = 0, blue = 0, alpha = 0;
     if (![color getRed:&red green:&green blue:&blue alpha:&alpha]) {
@@ -184,6 +304,9 @@ NSString *XMReaderHexColor(UIColor *color) {
         [color getWhite:&white alpha:&alpha];
         red = green = blue = white;
     }
+    red = fmin(fmax(red, 0.0), 1.0);
+    green = fmin(fmax(green, 0.0), 1.0);
+    blue = fmin(fmax(blue, 0.0), 1.0);
     return [NSString stringWithFormat:@"#%02lx%02lx%02lx",
             lround(red * 255.0), lround(green * 255.0), lround(blue * 255.0)];
 }
@@ -220,7 +343,12 @@ static NSURL *XMReaderSafeHTMLResourceURL(NSString *reference,
     return resolved;
 }
 
-static BOOL XMReaderImageURLIsSafe(NSURL *URL) {
+BOOL XMReaderFileIsSafeImageAtURL(NSURL *URL) {
+    NSString *extension = URL.pathExtension.lowercaseString;
+    if ([extension isEqualToString:@"svg"] || [extension isEqualToString:@"xml"] ||
+        [extension isEqualToString:@"html"] || [extension isEqualToString:@"xhtml"]) {
+        return NO;
+    }
     NSDictionary *attributes =
         [[NSFileManager defaultManager] attributesOfItemAtPath:URL.path error:nil];
     if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
@@ -229,13 +357,34 @@ static BOOL XMReaderImageURLIsSafe(NSURL *URL) {
     }
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)URL, NULL);
     if (!source) return NO;
-    NSDictionary *properties =
-        CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    size_t imageCount = CGImageSourceGetCount(source);
+    if (imageCount == 0 || imageCount > 128) {
+        CFRelease(source);
+        return NO;
+    }
+    unsigned long long totalPixels = 0;
+    BOOL safe = YES;
+    for (size_t index = 0; index < imageCount; index++) {
+        NSDictionary *properties =
+            CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+        unsigned long long width =
+            [properties[(NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+        unsigned long long height =
+            [properties[(NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+        if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+            width > 40000000ULL / height) {
+            safe = NO;
+            break;
+        }
+        unsigned long long pixels = width * height;
+        if (pixels > 80000000ULL - totalPixels) {
+            safe = NO;
+            break;
+        }
+        totalPixels += pixels;
+    }
     CFRelease(source);
-    unsigned long long width = [properties[(NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
-    unsigned long long height = [properties[(NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
-    return width > 0 && height > 0 && width <= 16384 && height <= 16384 &&
-        width <= 40000000ULL / height;
+    return safe;
 }
 
 static BOOL XMReaderCSSResourceURLIsSafe(NSURL *URL) {
@@ -247,7 +396,7 @@ static BOOL XMReaderCSSResourceURLIsSafe(NSURL *URL) {
     CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)URL, NULL);
     if (!source) return YES; // Non-image resources such as local fonts remain allowed.
     CFRelease(source);
-    return XMReaderImageURLIsSafe(URL);
+    return XMReaderFileIsSafeImageAtURL(URL);
 }
 
 static BOOL XMReaderHTMLLinkIsSafe(NSString *reference,
@@ -265,10 +414,38 @@ static BOOL XMReaderHTMLLinkIsSafe(NSString *reference,
     return XMReaderSafeHTMLResourceURL(trimmed, baseURL, allowedRootURL) != nil;
 }
 
+static NSArray<NSTextCheckingResult *> *XMReaderLimitedRegexMatches(
+    NSRegularExpression *expression,
+    NSString *string,
+    NSUInteger maximumCount,
+    BOOL *exceededLimit) {
+    NSMutableArray<NSTextCheckingResult *> *matches = [NSMutableArray array];
+    __block BOOL exceeded = NO;
+    [expression enumerateMatchesInString:string
+                                 options:0
+                                   range:NSMakeRange(0, string.length)
+                              usingBlock:^(NSTextCheckingResult *result,
+                                           NSMatchingFlags flags,
+                                           BOOL *stop) {
+        if (!result) return;
+        if (matches.count >= maximumCount) {
+            exceeded = YES;
+            *stop = YES;
+            return;
+        }
+        [matches addObject:result];
+    }];
+    if (exceededLimit) *exceededLimit = exceeded;
+    return matches;
+}
+
 static NSString *XMReaderSanitizedCSS(NSString *CSS,
                                       NSURL *baseURL,
-                                      NSURL *allowedRootURL) {
+                                      NSURL *allowedRootURL,
+                                      NSMutableDictionary<NSString *, NSNumber *> *resourceSafetyByURL) {
     if (CSS.length == 0) return @"";
+    static const NSUInteger maximumCSSCharacters = 4 * 1024 * 1024;
+    if (CSS.length > maximumCSSCharacters) return @"";
     NSMutableString *result = [CSS mutableCopy];
     NSRegularExpression *comments = [NSRegularExpression
         regularExpressionWithPattern:@"/\\*.*?\\*/"
@@ -280,8 +457,10 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
         regularExpressionWithPattern:@"\\\\([0-9a-fA-F]{1,6})[\\t\\n\\r\\f ]?"
                               options:0
                                 error:nil];
+    BOOL exceededMatchLimit = NO;
     NSArray<NSTextCheckingResult *> *escapeMatches =
-        [hexEscapes matchesInString:result options:0 range:NSMakeRange(0, result.length)];
+        XMReaderLimitedRegexMatches(hexEscapes, result, 16384, &exceededMatchLimit);
+    if (exceededMatchLimit) return @"";
     for (NSTextCheckingResult *match in escapeMatches.reverseObjectEnumerator) {
         NSString *hex = [result substringWithRange:[match rangeAtIndex:1]];
         unsigned int value = 0;
@@ -315,21 +494,40 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
         regularExpressionWithPattern:@"(?is)url\\(\\s*([\"']?)(.*?)\\1\\s*\\)"
                               options:0
                                 error:nil];
+    if (!resourceSafetyByURL) resourceSafetyByURL = [NSMutableDictionary dictionary];
     NSArray<NSTextCheckingResult *> *matches =
-        [URLs matchesInString:result options:0 range:NSMakeRange(0, result.length)];
+        XMReaderLimitedRegexMatches(URLs, result, 16384, &exceededMatchLimit);
+    if (exceededMatchLimit) return @"";
     for (NSTextCheckingResult *match in matches.reverseObjectEnumerator) {
         if (match.numberOfRanges < 3) continue;
         NSString *reference = [result substringWithRange:[match rangeAtIndex:2]];
         NSURL *resourceURL = XMReaderSafeHTMLResourceURL(reference, baseURL, allowedRootURL);
         NSDictionary *attributes = resourceURL
             ? [[NSFileManager defaultManager] attributesOfItemAtPath:resourceURL.path error:nil] : nil;
-        NSString *replacement = resourceURL && [attributes fileSize] <= 8 * 1024 * 1024 &&
-            XMReaderCSSResourceURLIsSafe(resourceURL)
+        NSString *resourceKey = resourceURL.absoluteString;
+        NSNumber *cachedSafety = resourceKey ? resourceSafetyByURL[resourceKey] : nil;
+        if (!cachedSafety && resourceKey) {
+            if (resourceSafetyByURL.count >= 4096) return @"";
+            cachedSafety = @([attributes fileSize] <= 8 * 1024 * 1024 &&
+                             XMReaderCSSResourceURLIsSafe(resourceURL));
+            resourceSafetyByURL[resourceKey] = cachedSafety;
+        }
+        NSString *replacement = resourceURL && cachedSafety.boolValue
             ? [NSString stringWithFormat:@"url(\"%@\")",
                XMReaderHTMLStringByEscaping(resourceURL.absoluteString)]
             : @"url(\"\")";
+        NSUInteger retainedLength = result.length - match.range.length;
+        if (retainedLength > maximumCSSCharacters ||
+            replacement.length > maximumCSSCharacters - retainedLength) {
+            return @"";
+        }
         [result replaceCharactersInRange:match.range withString:replacement];
     }
+    NSUInteger lessThanCount = 0;
+    for (NSUInteger index = 0; index < result.length; index++) {
+        if ([result characterAtIndex:index] == '<') lessThanCount += 1;
+    }
+    if (lessThanCount > (maximumCSSCharacters - result.length) / 3) return @"";
     [result replaceOccurrencesOfString:@"<"
                             withString:@"\\3c "
                                options:0
@@ -344,12 +542,15 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
 @property (nonatomic, strong) NSMutableString *styleBuffer;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *ignoredEndCounts;
 @property (nonatomic, strong) NSMutableSet<NSString *> *processedStylesheetURLs;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *imageSafetyByURL;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *CSSResourceSafetyByURL;
 @property (nonatomic, assign) NSUInteger suppressionDepth;
 @property (nonatomic, assign) NSUInteger styleDepth;
 @property (nonatomic, assign) NSUInteger elementDepth;
 @property (nonatomic, assign) NSUInteger elementCount;
 @property (nonatomic, assign) NSUInteger linkedStylesheetCount;
 @property (nonatomic, assign) NSUInteger linkedStylesheetBytes;
+@property (nonatomic, assign) NSUInteger inputCharacterCount;
 @property (nonatomic, strong) NSError *sanitizationError;
 @end
 
@@ -364,6 +565,8 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
         _styleBuffer = [NSMutableString string];
         _ignoredEndCounts = [NSMutableDictionary dictionary];
         _processedStylesheetURLs = [NSMutableSet set];
+        _imageSafetyByURL = [NSMutableDictionary dictionary];
+        _CSSResourceSafetyByURL = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -376,14 +579,23 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
 }
 
 - (BOOL)appendOutput:(NSString *)string parser:(DTHTMLParser *)parser {
-    static const NSUInteger maximumOutputCharacters = 32 * 1024 * 1024;
-    if (self.output.length > maximumOutputCharacters ||
-        string.length > maximumOutputCharacters - self.output.length) {
+    if (self.output.length > XMReaderMaximumSanitizedHTMLCharacters ||
+        string.length > XMReaderMaximumSanitizedHTMLCharacters - self.output.length) {
         [self stopParser:parser description:@"Sanitized chapter output exceeds the memory budget."];
         return NO;
     }
     [self.output appendString:string];
     return YES;
+}
+
+- (BOOL)appendEscapedText:(NSString *)string parser:(DTHTMLParser *)parser {
+    NSUInteger remaining = XMReaderMaximumSanitizedHTMLCharacters -
+        MIN(self.output.length, XMReaderMaximumSanitizedHTMLCharacters);
+    if (!XMReaderHTMLEscapedCharacterCount(string, remaining, NULL)) {
+        [self stopParser:parser description:@"Sanitized chapter output exceeds the memory budget."];
+        return NO;
+    }
+    return [self appendOutput:XMReaderHTMLStringByEscaping(string) parser:parser];
 }
 
 - (BOOL)isResourceAttribute:(NSString *)attribute element:(NSString *)element {
@@ -395,6 +607,19 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
     return [attribute isEqualToString:@"href"] &&
         ([element isEqualToString:@"link"] || [element isEqualToString:@"image"] ||
          [element isEqualToString:@"use"]);
+}
+
+- (BOOL)isSafeImageURL:(NSURL *)URL parser:(DTHTMLParser *)parser {
+    NSString *key = URL.absoluteString;
+    NSNumber *cached = self.imageSafetyByURL[key];
+    if (cached) return cached.boolValue;
+    if (self.imageSafetyByURL.count >= 4096) {
+        [self stopParser:parser description:@"The chapter references too many image resources."];
+        return NO;
+    }
+    BOOL safe = XMReaderFileIsSafeImageAtURL(URL);
+    self.imageSafetyByURL[key] = @(safe);
+    return safe;
 }
 
 - (NSString *)sanitizedLinkedStylesheet:(NSString *)reference parser:(DTHTMLParser *)parser {
@@ -421,7 +646,8 @@ static NSString *XMReaderSanitizedCSS(NSString *CSS,
     if (!data) return nil;
     NSString *CSS = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!CSS) CSS = [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
-    return CSS ? XMReaderSanitizedCSS(CSS, stylesheetURL, self.allowedRootURL) : nil;
+    return CSS ? XMReaderSanitizedCSS(
+        CSS, stylesheetURL, self.allowedRootURL, self.CSSResourceSafetyByURL) : nil;
 }
 
 - (void)parser:(DTHTMLParser *)parser
@@ -429,7 +655,18 @@ didStartElement:(NSString *)elementName
     attributes:(NSDictionary *)attributeDict {
     self.elementDepth += 1;
     self.elementCount += 1;
-    if (self.elementDepth > 256 || self.elementCount > 200000) {
+    for (NSString *key in attributeDict) {
+        NSString *value = [attributeDict[key] description] ?: @"";
+        if (key.length > 1024 || value.length > 1024 * 1024 ||
+            key.length > 16 * 1024 * 1024 - self.inputCharacterCount ||
+            value.length > 16 * 1024 * 1024 - self.inputCharacterCount - key.length) {
+            [self stopParser:parser description:@"The chapter attributes exceed safety limits."];
+            return;
+        }
+        self.inputCharacterCount += key.length + value.length;
+    }
+    if (self.elementDepth > 256 || self.elementCount > 200000 ||
+        attributeDict.count > 1024) {
         [self stopParser:parser description:@"The chapter exceeds HTML structural safety limits."];
         return;
     }
@@ -476,13 +713,32 @@ didStartElement:(NSString *)elementName
         if ([self isResourceAttribute:key element:element]) {
             NSURL *resourceURL =
                 XMReaderSafeHTMLResourceURL(value, self.baseURL, self.allowedRootURL);
+            BOOL requiresSafeImage =
+                [element isEqualToString:@"img"] || [element isEqualToString:@"image"] ||
+                [key isEqualToString:@"background"] || [key isEqualToString:@"poster"];
             if (!resourceURL ||
-                ([element isEqualToString:@"img"] && [key isEqualToString:@"src"] &&
-                 !XMReaderImageURLIsSafe(resourceURL))) continue;
+                (requiresSafeImage && ![self isSafeImageURL:resourceURL parser:parser])) {
+                if (self.sanitizationError) return;
+                continue;
+            }
         } else if ([key isEqualToString:@"href"]) {
             if (!XMReaderHTMLLinkIsSafe(value, self.baseURL, self.allowedRootURL)) continue;
         } else if ([key isEqualToString:@"style"]) {
-            value = XMReaderSanitizedCSS(value, self.baseURL, self.allowedRootURL);
+            if (value.length > 2 * 1024 * 1024) {
+                [self stopParser:parser description:@"An inline style exceeds the safety limit."];
+                return;
+            }
+            value = XMReaderSanitizedCSS(
+                value, self.baseURL, self.allowedRootURL, self.CSSResourceSafetyByURL);
+        }
+        NSUInteger fixedLength = key.length + 4;
+        NSUInteger remaining = XMReaderMaximumSanitizedHTMLCharacters -
+            MIN(self.output.length, XMReaderMaximumSanitizedHTMLCharacters);
+        if (fixedLength > remaining ||
+            !XMReaderHTMLEscapedCharacterCount(
+                value, remaining - fixedLength, NULL)) {
+            [self stopParser:parser description:@"Sanitized chapter output exceeds the memory budget."];
+            return;
         }
         NSString *attribute = [NSString stringWithFormat:@" %@=\"%@\"",
             key, XMReaderHTMLStringByEscaping(value)];
@@ -496,6 +752,11 @@ didStartElement:(NSString *)elementName
 }
 
 - (void)parser:(DTHTMLParser *)parser foundCharacters:(NSString *)string {
+    if (string.length > 16 * 1024 * 1024 - self.inputCharacterCount) {
+        [self stopParser:parser description:@"The chapter text exceeds safety limits."];
+        return;
+    }
+    self.inputCharacterCount += string.length;
     if (self.suppressionDepth > 0) return;
     if (self.styleDepth > 0) {
         if (self.styleBuffer.length > 2 * 1024 * 1024 ||
@@ -505,13 +766,18 @@ didStartElement:(NSString *)elementName
         }
         [self.styleBuffer appendString:string];
     } else {
-        [self appendOutput:XMReaderHTMLStringByEscaping(string) parser:parser];
+        [self appendEscapedText:string parser:parser];
     }
 }
 
 - (void)parser:(DTHTMLParser *)parser foundCDATA:(NSData *)CDATABlock {
-    if (self.suppressionDepth > 0) return;
     NSString *string = [[NSString alloc] initWithData:CDATABlock encoding:NSUTF8StringEncoding] ?: @"";
+    if (string.length > 16 * 1024 * 1024 - self.inputCharacterCount) {
+        [self stopParser:parser description:@"The chapter text exceeds safety limits."];
+        return;
+    }
+    self.inputCharacterCount += string.length;
+    if (self.suppressionDepth > 0) return;
     if (self.styleDepth > 0) {
         if (self.styleBuffer.length > 2 * 1024 * 1024 ||
             string.length > 2 * 1024 * 1024 - self.styleBuffer.length) {
@@ -520,7 +786,7 @@ didStartElement:(NSString *)elementName
         }
         [self.styleBuffer appendString:string];
     } else {
-        [self appendOutput:XMReaderHTMLStringByEscaping(string) parser:parser];
+        [self appendEscapedText:string parser:parser];
     }
 }
 
@@ -543,7 +809,9 @@ didStartElement:(NSString *)elementName
     }
     if ([element isEqualToString:@"style"] && self.styleDepth > 0) {
         NSString *CSS =
-            XMReaderSanitizedCSS(self.styleBuffer, self.baseURL, self.allowedRootURL);
+            XMReaderSanitizedCSS(
+                self.styleBuffer, self.baseURL, self.allowedRootURL,
+                self.CSSResourceSafetyByURL);
         if (![self appendOutput:CSS parser:parser]) return;
         [self.styleBuffer setString:@""];
         self.styleDepth -= 1;

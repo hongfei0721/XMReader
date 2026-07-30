@@ -65,6 +65,18 @@ static BOOL XMDOCXIsOfficeDocumentRelationship(NSString *type) {
     return [types containsObject:type.lowercaseString];
 }
 
+static NSRegularExpression *XMDOCXHeadingExpression(void) {
+    static NSRegularExpression *expression;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        expression = [NSRegularExpression
+            regularExpressionWithPattern:@"(?:heading|标题)[^0-9]*([1-9])"
+                                  options:NSRegularExpressionCaseInsensitive
+                                    error:nil];
+    });
+    return expression;
+}
+
 static NSURL *XMDOCXResolveURL(NSURL *rootURL, NSURL *sourceDirectoryURL, NSString *target) {
     if (target.length == 0) return nil;
     NSString *decoded = target.stringByRemovingPercentEncoding ?: target;
@@ -136,6 +148,7 @@ static NSData *XMDOCXReadData(NSURL *URL,
 @property (nonatomic, assign) NSUInteger characterCount;
 @property (nonatomic, assign) NSUInteger generatedHTMLCharacterCount;
 @property (nonatomic, strong) NSError *parseError;
+@property (nonatomic, strong) NSProgress *progress;
 @end
 
 @implementation XMDOCXBodyParser
@@ -266,6 +279,14 @@ didStartElement:(NSString *)elementName
      attributes:(NSDictionary<NSString *,NSString *> *)attributeDict {
     self.elementDepth += 1;
     self.elementCount += 1;
+    if (self.progress.cancelled) {
+        if (!self.parseError) {
+            self.parseError = XMReaderMakeError(
+                XMReaderErrorCancelled, @"DOCX import was cancelled.", nil);
+        }
+        [parser abortParsing];
+        return;
+    }
     for (NSString *key in attributeDict) {
         self.characterCount += key.length + [attributeDict[key] length];
     }
@@ -290,7 +311,13 @@ didStartElement:(NSString *)elementName
     } else if ([name isEqualToString:@"r"]) {
         [self resetRunStyle];
     } else if ([name isEqualToString:@"pstyle"]) {
-        self.paragraphStyle = XMAttribute(attributeDict, @"val") ?: @"";
+        NSString *style = XMAttribute(attributeDict, @"val") ?: @"";
+        if (style.length > 1024) {
+            [self stopParser:parser
+                 description:@"A DOCX paragraph style exceeds its safety limit."];
+            return;
+        }
+        self.paragraphStyle = style;
     } else if ([name isEqualToString:@"outlinelvl"]) {
         self.outlineLevel = [XMAttribute(attributeDict, @"val") integerValue];
     } else if ([name isEqualToString:@"b"]) {
@@ -377,12 +404,10 @@ didStartElement:(NSString *)elementName
     } else if ([name isEqualToString:@"p"]) {
         NSInteger headingLevel = 0;
         NSString *lowerStyle = self.paragraphStyle.lowercaseString;
-        NSRegularExpression *headingExpression =
-            [NSRegularExpression regularExpressionWithPattern:@"(?:heading|标题)[^0-9]*([1-9])"
-                                                       options:NSRegularExpressionCaseInsensitive
-                                                         error:nil];
         NSTextCheckingResult *headingMatch =
-            [headingExpression firstMatchInString:lowerStyle options:0 range:NSMakeRange(0, lowerStyle.length)];
+            [XMDOCXHeadingExpression() firstMatchInString:lowerStyle
+                                                  options:0
+                                                    range:NSMakeRange(0, lowerStyle.length)];
         if (headingMatch.numberOfRanges > 1) {
             headingLevel = [[lowerStyle substringWithRange:[headingMatch rangeAtIndex:1]] integerValue];
         } else if (self.outlineLevel >= 0 && self.outlineLevel <= 8) {
@@ -526,6 +551,11 @@ foundExternalEntityDeclarationWithName:(NSString *)name
             return nil;
         }
         for (XMXMLNode *relationship in rootRelationshipNodes) {
+            if (progress.cancelled) {
+                if (error) *error = XMReaderMakeError(
+                    XMReaderErrorCancelled, @"DOCX import was cancelled.", nil);
+                return nil;
+            }
             NSString *relationshipID = relationship.attributes[@"id"];
             NSString *type = relationship.attributes[@"type"];
             NSString *target = relationship.attributes[@"target"];
@@ -568,6 +598,7 @@ foundExternalEntityDeclarationWithName:(NSString *)name
 
     NSMutableDictionary<NSString *, NSURL *> *internalRelationships = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *externalRelationships = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *relationshipIDs = [NSMutableSet set];
     NSURL *relationshipsDirectory =
         [documentURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"_rels"];
     NSURL *relationshipsURL = [relationshipsDirectory URLByAppendingPathComponent:
@@ -593,6 +624,11 @@ foundExternalEntityDeclarationWithName:(NSString *)name
         return nil;
     }
     for (XMXMLNode *relationship in relationshipNodes) {
+        if (progress.cancelled) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorCancelled, @"DOCX import was cancelled.", nil);
+            return nil;
+        }
         NSString *relationshipID = relationship.attributes[@"id"];
         NSString *type = relationship.attributes[@"type"];
         NSString *target = relationship.attributes[@"target"];
@@ -607,7 +643,15 @@ foundExternalEntityDeclarationWithName:(NSString *)name
             return nil;
         }
         NSString *targetMode = targetModeValue.lowercaseString;
-        if (relationshipID.length == 0 || target.length == 0) continue;
+        if (relationshipID.length == 0) continue;
+        if ([relationshipIDs containsObject:relationshipID]) {
+            if (error) *error = XMReaderMakeError(
+                XMReaderErrorInvalidDocument,
+                @"The DOCX package contains duplicate relationship IDs.", nil);
+            return nil;
+        }
+        [relationshipIDs addObject:relationshipID];
+        if (target.length == 0) continue;
         if ([targetMode isEqualToString:@"external"]) {
             NSURL *externalURL = [NSURL URLWithString:target];
             if ([externalURL.scheme.lowercaseString isEqualToString:@"http"] ||
@@ -628,6 +672,7 @@ foundExternalEntityDeclarationWithName:(NSString *)name
     XMDOCXBodyParser *bodyParser = [[XMDOCXBodyParser alloc] init];
     bodyParser.internalRelationships = internalRelationships;
     bodyParser.externalRelationships = externalRelationships;
+    bodyParser.progress = progress;
     NSXMLParser *parser = [[NSXMLParser alloc] initWithData:documentData];
     parser.shouldProcessNamespaces = NO;
     parser.shouldResolveExternalEntities = NO;
@@ -643,7 +688,8 @@ foundExternalEntityDeclarationWithName:(NSString *)name
         return nil;
     }
 
-    NSString *fallbackTitle = sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled";
+    NSString *fallbackTitle = XMReaderLimitedString(
+        sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
     NSString *title = fallbackTitle;
     NSMutableArray<NSString *> *authors = [NSMutableArray array];
     NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
@@ -651,9 +697,12 @@ foundExternalEntityDeclarationWithName:(NSString *)name
     NSData *propertiesData = XMDOCXReadData(propertiesURL, 2 * 1024 * 1024, NO, nil);
     XMXMLDocument *properties =
         propertiesData ? [XMXMLDocument documentWithData:propertiesData error:nil] : nil;
-    NSString *propertyTitle = [[properties.root descendantsNamed:@"title"] firstObject].text;
-    NSString *creator = [[properties.root descendantsNamed:@"creator"] firstObject].text;
-    NSString *subject = [[properties.root descendantsNamed:@"subject"] firstObject].text;
+    NSString *propertyTitle = XMReaderLimitedString(
+        [[properties.root descendantsNamed:@"title"] firstObject].text, 1024);
+    NSString *creator = XMReaderLimitedString(
+        [[properties.root descendantsNamed:@"creator"] firstObject].text, 1024);
+    NSString *subject = XMReaderLimitedString(
+        [[properties.root descendantsNamed:@"subject"] firstObject].text, 4096);
     if (propertyTitle.length > 0) title = propertyTitle;
     if (creator.length > 0) [authors addObject:creator];
     if (subject.length > 0) metadata[@"subject"] = subject;
@@ -685,6 +734,11 @@ foundExternalEntityDeclarationWithName:(NSString *)name
         [currentText setString:@""];
     };
     for (NSDictionary *block in bodyParser.blocks) {
+        if (progress.cancelled) {
+            chapterBudgetError = XMReaderMakeError(
+                XMReaderErrorCancelled, @"DOCX import was cancelled.", nil);
+            break;
+        }
         NSInteger heading = [block[@"heading"] integerValue];
         BOOL pageBreak = [block[@"pageBreak"] boolValue];
         if ((heading > 0 || pageBreak) && currentHTML.length > 0) {
@@ -692,7 +746,7 @@ foundExternalEntityDeclarationWithName:(NSString *)name
             if (chapterBudgetError) break;
         }
         if (heading > 0 && [block[@"text"] length] > 0) {
-            currentTitle = block[@"text"];
+            currentTitle = XMReaderLimitedString(block[@"text"], 1024);
         } else if (chapterPayloads.count > 0 && currentHTML.length == 0) {
             currentTitle = [NSString stringWithFormat:@"第 %lu 部分",
                             (unsigned long)chapterPayloads.count + 1];
@@ -726,10 +780,17 @@ foundExternalEntityDeclarationWithName:(NSString *)name
     NSMutableArray<XMChapter *> *chapters = [NSMutableArray array];
     __block NSError *chapterWriteError = nil;
     [chapterPayloads enumerateObjectsUsingBlock:^(NSDictionary *payload, NSUInteger index, BOOL *stop) {
+        if (progress.cancelled) {
+            chapterWriteError = XMReaderMakeError(
+                XMReaderErrorCancelled, @"DOCX import was cancelled.", nil);
+            *stop = YES;
+            return;
+        }
         NSURL *chapterURL = [chapterDirectory URLByAppendingPathComponent:
             [NSString stringWithFormat:@"xmreader-chapter-%05lu.xhtml", (unsigned long)index]];
         NSError *writeError = nil;
-        if (!XMReaderWriteHTML(payload[@"html"], payload[@"title"], chapterURL, &writeError)) {
+        if (!XMReaderWriteHTML(payload[@"html"], payload[@"title"], chapterURL, &writeError) ||
+            !XMReaderSanitizeHTMLAtURL(chapterURL, workDirectoryURL, &writeError)) {
             chapterWriteError = writeError ?: XMReaderMakeError(
                 XMReaderErrorFileUnavailable, @"A DOCX chapter could not be written.", nil);
             *stop = YES;
@@ -753,7 +814,7 @@ foundExternalEntityDeclarationWithName:(NSString *)name
     NSURL *coverURL = nil;
     for (NSString *name in @[@"thumbnail.jpeg", @"thumbnail.jpg", @"thumbnail.png"]) {
         NSURL *candidate = [[expandedURL URLByAppendingPathComponent:@"docProps"] URLByAppendingPathComponent:name];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate.path]) {
+        if (XMReaderFileIsSafeImageAtURL(candidate)) {
             coverURL = candidate;
             break;
         }

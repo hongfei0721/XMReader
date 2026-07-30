@@ -12,7 +12,8 @@
                           PDFPageIndex:(NSUInteger)PDFPageIndex {
     self = [super init];
     if (self) {
-        _bookIdentifier = [bookIdentifier copy];
+        _bookIdentifier = [bookIdentifier isKindOfClass:NSString.class]
+            ? [bookIdentifier copy] : @"";
         _chapterIndex = chapterIndex;
         _characterLocation = characterLocation;
         _PDFPageIndex = PDFPageIndex;

@@ -26,6 +26,20 @@
                                                @"The chapter cannot be laid out at this page size.", nil);
         return nil;
     }
+    NSDictionary *attributes = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:chapter.contentURL.path error:error];
+    if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (error && attributes) {
+            *error = XMReaderMakeError(
+                XMReaderErrorRendering, @"The chapter content is not a regular file.", nil);
+        }
+        return nil;
+    }
+    if ([attributes fileSize] > 32 * 1024 * 1024) {
+        if (error) *error = XMReaderMakeError(
+            XMReaderErrorResourceLimit, @"The chapter is too large to lay out safely.", nil);
+        return nil;
+    }
     NSData *data = [NSData dataWithContentsOfURL:chapter.contentURL
                                          options:NSDataReadingMappedIfSafe
                                            error:error];
@@ -51,7 +65,7 @@
     NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
     NSUInteger location = 0;
     CGRect pageRect = (CGRect){CGPointZero, pageSize};
-    const NSUInteger maximumPageCount = 100000;
+    const NSUInteger maximumPageCount = 20000;
     while (location < attributedString.length && frames.count < maximumPageCount) {
         DTCoreTextLayoutFrame *frame =
             [layouter layoutFrameWithRect:pageRect range:NSMakeRange(location, 0)];
