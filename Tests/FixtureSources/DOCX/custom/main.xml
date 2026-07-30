@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>第一章 DOCX</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>粗体</w:t></w:r>
+      <w:r><w:t xml:space="preserve"> 正文 &amp; 符号</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:hyperlink r:id="rId5"><w:r><w:t>外部链接</w:t></w:r></w:hyperlink>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:r><w:t>第二节</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>最后一段</w:t></w:r>
+      <w:del><w:r><w:t>删除内容</w:t></w:r></w:del>
+    </w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>

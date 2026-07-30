@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate fixtures and libmobi
+        run: bash scripts/validate.sh
+
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CocoaPods
+        run: sudo gem install cocoapods -v 1.17.0 --no-document
+      - name: Lint Core-only integration
+        run: pod lib lint XMReader.podspec --subspec=Core --skip-tests --allow-warnings
+      - name: Lint all formats and run parser tests
+        run: pod lib lint XMReader.podspec --test-specs=Tests --allow-warnings
+      - name: Build demo
+        run: |
+          pod install --project-directory=Example
+          xcodebuild build \
+            -workspace Example/XMReaderDemo.xcworkspace \
+            -scheme XMReaderDemo \
+            -sdk iphonesimulator \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO

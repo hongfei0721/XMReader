@@ -1,0 +1,29 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import "XMReaderTypes.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+FOUNDATION_EXPORT NSError *XMReaderMakeError(XMReaderErrorCode code,
+                                              NSString *description,
+                                              nullable NSError *underlyingError);
+FOUNDATION_EXPORT NSString *XMReaderHTMLStringByEscaping(NSString *string);
+FOUNDATION_EXPORT NSString *XMReaderXMLLocalName(NSString *qualifiedName);
+FOUNDATION_EXPORT nullable NSURL *XMReaderSafeChildURL(NSURL *rootURL, NSString *relativePath);
+FOUNDATION_EXPORT BOOL XMReaderEnsureDirectory(
+    NSURL *URL, NSError * _Nullable * _Nullable error);
+FOUNDATION_EXPORT BOOL XMReaderWriteHTML(NSString *body,
+                                         NSString *title,
+                                         NSURL *URL,
+                                         NSError * _Nullable * _Nullable error);
+FOUNDATION_EXPORT nullable NSString *XMReaderSHA256ForFile(NSURL *URL,
+                                                           NSProgress * _Nullable progress,
+                                                           NSError * _Nullable * _Nullable error);
+FOUNDATION_EXPORT NSString *XMReaderFirstHTMLHeading(NSData *data);
+FOUNDATION_EXPORT NSString *XMReaderHexColor(UIColor *color);
+FOUNDATION_EXPORT NSString *XMReaderSanitizedFileName(NSString *name);
+FOUNDATION_EXPORT BOOL XMReaderSanitizeHTMLAtURL(NSURL *URL,
+                                                 NSURL *allowedRootURL,
+                                                 NSError * _Nullable * _Nullable error);
+
+NS_ASSUME_NONNULL_END

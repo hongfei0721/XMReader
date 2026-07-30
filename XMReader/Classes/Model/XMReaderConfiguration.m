@@ -1,0 +1,54 @@
+#import "XMReaderConfiguration.h"
+
+@implementation XMReaderConfiguration
+
++ (instancetype)defaultConfiguration {
+    return [[self alloc] init];
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _fontName = @"";
+        _fontSize = 18.0;
+        _lineHeightMultiple = 1.45;
+        _contentInsets = UIEdgeInsetsMake(54.0, 24.0, 48.0, 24.0);
+        _theme = XMReaderThemePaper;
+        _remembersPosition = YES;
+    }
+    return self;
+}
+
+- (UIColor *)backgroundColor {
+    switch (self.theme) {
+        case XMReaderThemeSepia: return [UIColor colorWithRed:0.94 green:0.89 blue:0.76 alpha:1.0];
+        case XMReaderThemeNight: return [UIColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:1.0];
+        case XMReaderThemePaper: return [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1.0];
+    }
+    return [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1.0];
+}
+
+- (UIColor *)textColor {
+    return self.theme == XMReaderThemeNight
+        ? [UIColor colorWithWhite:0.82 alpha:1.0]
+        : [UIColor colorWithWhite:0.14 alpha:1.0];
+}
+
+- (UIColor *)secondaryTextColor {
+    return self.theme == XMReaderThemeNight
+        ? [UIColor colorWithWhite:0.58 alpha:1.0]
+        : [UIColor colorWithWhite:0.42 alpha:1.0];
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    XMReaderConfiguration *copy = [[[self class] allocWithZone:zone] init];
+    copy.fontName = self.fontName;
+    copy.fontSize = self.fontSize;
+    copy.lineHeightMultiple = self.lineHeightMultiple;
+    copy.contentInsets = self.contentInsets;
+    copy.theme = self.theme;
+    copy.remembersPosition = self.remembersPosition;
+    return copy;
+}
+
+@end
