@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - agent/demo-recording
+  pull_request:
+    branches:
+      - main
 
 jobs:
   record:
