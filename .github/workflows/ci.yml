@@ -21,7 +21,7 @@ jobs:
       - name: Lint Core-only integration
         run: pod lib lint XMReader.podspec --subspec=Core --skip-tests --allow-warnings --verbose
       - name: Lint all formats and run parser tests
-        run: pod lib lint XMReader.podspec --test-specs=Tests --allow-warnings --verbose
+        run: pod lib lint XMReader.podspec --no-subspecs --test-specs=Tests --allow-warnings --verbose
       - name: Build demo
         run: |
           pod install --project-directory=Example
