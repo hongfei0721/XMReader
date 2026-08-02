@@ -32,7 +32,7 @@ platform :ios, '14.0'
 
 target 'YourApp' do
   use_frameworks!
-  pod 'XMReader', :git => 'https://github.com/hongfei0721/XMReader.git'
+  pod 'XMReader', '~> 0.1.0'
 end
 ```
 
@@ -47,7 +47,7 @@ end
 如需无 DRM 的 MOBI/AZW3，请明确选择 LGPL 组件：
 
 ```ruby
-pod 'XMReader/MOBI', :git => 'https://github.com/hongfei0721/XMReader.git'
+pod 'XMReader/MOBI', '~> 0.1.0'
 ```
 
 `XMReader/MOBI` 会静态编译 vendored libmobi。分发应用前请阅读
