@@ -7,3 +7,15 @@ build/
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.pem
+*.key
+*.cer
+*.p8
