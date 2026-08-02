@@ -6,7 +6,7 @@ XMReader 是一个面向 iOS 14+ 的 Objective-C 阅读器组件，支持：
 - TXT（UTF-8、UTF-16、GB18030、Big5、Shift-JIS、Windows-1252）
 - DOCX
 - PDF
-- 无 DRM 的 MOBI/MOBI7 与 KF8/AZW3
+- 可选的无 DRM MOBI/MOBI7 与 KF8/AZW3
 
 可重排格式统一转换为章节 HTML，使用 DTCoreText 1.6.28 排版和分页；PDF
 保留固定版式，使用 PDFKit 显示。整体借鉴 XDSReader 的“书籍—章节—阅读会话”
@@ -43,11 +43,15 @@ end
 
 当前 DTCoreText 2.x 已迁移到 Swift，不适合本项目的纯 Objective-C 目标。
 
-如果不需要 MOBI/AZW3，也不希望引入 LGPL 组件：
+默认安装只包含 MIT/BSD 许可链路的 Core，支持 EPUB、TXT、DOCX 和 PDF。
+如需无 DRM 的 MOBI/AZW3，请明确选择 LGPL 组件：
 
 ```ruby
-pod 'XMReader/Core', :git => 'https://github.com/hongfei0721/XMReader.git'
+pod 'XMReader/MOBI', :git => 'https://github.com/hongfei0721/XMReader.git'
 ```
+
+`XMReader/MOBI` 会静态编译 vendored libmobi。分发应用前请阅读
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 并评估 LGPL 合规要求。
 
 ## 使用
 
@@ -148,6 +152,6 @@ CRC、损坏 deflate、声明大小和 EOCD 边界。
 ## 许可证
 
 XMReader 自有代码为 MIT。DTCoreText 和 DTFoundation 为 BSD 2-Clause。
-`XMReader/MOBI` subspec 随附的 libmobi 为 LGPL-3.0-or-later；分发包含该 subspec
+`XMReader/MOBI` 是非默认的可选 subspec，随附的 libmobi 为 LGPL-3.0-or-later；分发包含该 subspec
 的应用时，需要满足 LGPL 的 notice、源码、重新链接和逆向工程条款。具体版本和
 完整说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
