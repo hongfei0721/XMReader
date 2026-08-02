@@ -36,6 +36,15 @@
 @property (nonatomic, assign) BOOL displayedInitialTextPage;
 @end
 
+static UIEdgeInsets XMEffectiveReaderInsets(UIView *view,
+                                            XMReaderConfiguration *configuration) {
+    UIEdgeInsets insets = configuration.contentInsets;
+    UIEdgeInsets safe = view.safeAreaInsets;
+    insets.top = MAX(insets.top, safe.top + 56.0);
+    insets.bottom = MAX(insets.bottom, safe.bottom + 66.0);
+    return insets;
+}
+
 @implementation XMReaderViewController
 
 - (instancetype)initWithBook:(XMBook *)book configuration:(XMReaderConfiguration *)configuration {
@@ -86,7 +95,7 @@
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.book.format == XMDocumentFormatPDF) return;
-    UIEdgeInsets insets = self.configuration.contentInsets;
+    UIEdgeInsets insets = XMEffectiveReaderInsets(self.view, self.configuration);
     CGSize size = CGSizeMake(MAX(0, self.view.bounds.size.width - insets.left - insets.right),
                              MAX(0, self.view.bounds.size.height - insets.top - insets.bottom));
     if (size.width < 40.0 || size.height < 40.0) return;
