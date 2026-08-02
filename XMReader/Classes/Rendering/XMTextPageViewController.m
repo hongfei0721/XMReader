@@ -33,7 +33,8 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = self.configuration.backgroundColor;
-    self.textView = [[DTAttributedTextContentView alloc] initWithFrame:CGRectZero];
+    CGRect initialFrame = (CGRect){CGPointZero, self.pageLayoutFrame.frame.size};
+    self.textView = [[DTAttributedTextContentView alloc] initWithFrame:initialFrame];
     self.textView.backgroundColor = UIColor.clearColor;
     self.textView.layoutFrame = self.pageLayoutFrame;
     self.textView.shouldDrawImages = YES;
@@ -47,6 +48,14 @@
         [self.textView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:insets.top],
         [self.textView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-insets.bottom],
     ]];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // DTCoreText invalidates the current bounds when a pre-built layout frame is
+    // assigned. Auto Layout resolves those bounds after viewDidLoad, so request
+    // one draw pass with the final non-zero size.
+    [self.textView setNeedsDisplay];
 }
 
 @end
