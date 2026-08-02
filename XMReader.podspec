@@ -1,21 +1,21 @@
 Pod::Spec.new do |s|
   s.name             = 'XMReader'
   s.version          = '0.1.0'
-  s.summary          = 'An Objective-C reader for EPUB, TXT, DOCX, PDF, MOBI and AZW3.'
+  s.summary          = 'An Objective-C reader for EPUB, TXT, DOCX, PDF, and optional MOBI/AZW3.'
   s.description      = <<-DESC
 XMReader normalizes reflowable documents into HTML and paginates them with
-DTCoreText. PDF keeps its fixed layout through PDFKit. The MOBI
+DTCoreText. PDF keeps its fixed layout through PDFKit. The optional MOBI
 subspec uses libmobi for DRM-free MOBI7 and KF8/AZW3 documents.
                        DESC
   s.homepage         = 'https://github.com/hongfei0721/XMReader'
-  s.license          = { :type => 'MIT AND LGPL-3.0-or-later', :file => 'LICENSE' }
+  s.license          = { :type => 'MIT', :file => 'LICENSE' }
   s.author           = { 'hongfei0721' => 'hongfei0721@users.noreply.github.com' }
   s.source           = { :git => 'https://github.com/hongfei0721/XMReader.git',
                          :tag => s.version.to_s }
   s.platform         = :ios, '14.0'
   s.requires_arc     = true
-  s.default_subspecs = 'Core', 'MOBI'
-  s.preserve_paths   = 'THIRD_PARTY_NOTICES.md'
+  s.default_subspecs = 'Core'
+  s.preserve_paths   = ['THIRD_PARTY_NOTICES.md', 'LICENSES/*']
 
   s.subspec 'Core' do |core|
     core.source_files = 'XMReader/Classes/**/*.{h,m}'
@@ -54,5 +54,6 @@ subspec uses libmobi for DRM-free MOBI7 and KF8/AZW3 documents.
     test.source_files = 'Tests/**/*.{h,m}'
     test.resources = 'Tests/Fixtures/*'
     test.frameworks = 'XCTest'
+    test.dependency 'XMReader/MOBI'
   end
 end
