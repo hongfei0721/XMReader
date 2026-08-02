@@ -474,13 +474,13 @@
 
 - (void)showTableOfContents {
     if (self.book.chapters.count == 0) return;
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
     XMTOCViewController *contents = [[XMTOCViewController alloc]
         initWithChapters:self.book.chapters
            selectedIndex:self.currentChapterIndex
            configuration:self.configuration
                selection:^(NSUInteger index) {
-                   __strong typeof(weakSelf) self = weakSelf;
+                   __strong __typeof__(weakSelf) self = weakSelf;
                    [self dismissViewControllerAnimated:YES completion:^{
                        if (self.book.format == XMDocumentFormatPDF) {
                            PDFPage *page = [self.PDFDocument pageAtIndex:self.book.chapters[index].PDFPageIndex];

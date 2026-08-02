@@ -54,8 +54,9 @@
                       error:&error];
     XCTAssertNotNil(book);
     XCTAssertNil(error);
-    XCTAssertEqual(book.chapters.count, 4);
-    XCTAssertEqualObjects(book.chapters.lastObject.title, @"第三章 结尾");
+    NSArray<NSString *> *titles = [book.chapters valueForKey:@"title"];
+    XCTAssertEqualObjects(
+        titles, (@[@"前言", @"第一章 开始", @"第二章 继续", @"第三章 结尾"]));
     NSString *preface = [NSString stringWithContentsOfURL:book.chapters.firstObject.contentURL
                                                  encoding:NSUTF8StringEncoding
                                                     error:nil];

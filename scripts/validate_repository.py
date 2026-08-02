@@ -25,10 +25,18 @@ def validate_dependencies() -> None:
         "DTCoreText', '1.6.28",
         "DTFoundation/DTZipArchive', '1.7.19",
         "s.platform         = :ios, '14.0'",
-        "s.default_subspecs = 'Core', 'MOBI'",
+        "s.default_subspecs = 'Core'",
+        "s.license          = { :type => 'MIT', :file => 'LICENSE' }",
+        "test.dependency 'XMReader/MOBI'",
     ):
         if required not in podspec:
             fail(f"podspec is missing {required!r}")
+    for forbidden in (
+        "s.default_subspecs = 'Core', 'MOBI'",
+        "MIT AND LGPL-3.0-or-later",
+    ):
+        if forbidden in podspec:
+            fail(f"podspec still contains obsolete setting {forbidden!r}")
 
 
 def validate_local_imports() -> None:
@@ -103,8 +111,39 @@ def validate_vendored_license() -> None:
         fail("vendored libmobi license or author list is missing")
     if not (vendor / "AUTHORS").read_text().strip():
         fail("vendored libmobi author attribution is empty")
-    if len(list(vendor.glob("*.c"))) < 10:
-        fail("vendored libmobi source set is incomplete")
+
+    expected_sources = {
+        "buffer.c",
+        "compression.c",
+        "debug.c",
+        "index.c",
+        "memory.c",
+        "meta.c",
+        "opf.c",
+        "parse_rawml.c",
+        "read.c",
+        "structure.c",
+        "util.c",
+        "xmlwriter.c",
+    }
+    actual_sources = {path.name for path in vendor.glob("*.c")}
+    if actual_sources != expected_sources:
+        fail(
+            "vendored libmobi source set differs from the audited parser-only set: "
+            f"missing={sorted(expected_sources - actual_sources)}, "
+            f"unexpected={sorted(actual_sources - expected_sources)}"
+        )
+
+    root_license = (ROOT / "LICENSE").read_text()
+    if "Third-party components" in root_license or "LGPL" in root_license:
+        fail("root LICENSE must contain only XMReader's MIT license")
+    for relative in (
+        "LICENSES/BSD-2-Clause.txt",
+        "LICENSES/LGPL-3.0-or-later.txt",
+        "THIRD_PARTY_NOTICES.md",
+    ):
+        if not (ROOT / relative).is_file():
+            fail(f"required license notice is missing: {relative}")
 
 
 def main() -> None:

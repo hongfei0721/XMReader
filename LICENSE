@@ -19,13 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Third-party components
-----------------------
-
-The MIT License above applies only to XMReader's original source. The
-`XMReader/MOBI` subspec compiles vendored libmobi source that remains licensed
-under LGPL-3.0-or-later. Its complete license is preserved at
-`XMReader/Vendor/libmobi/COPYING`. DTCoreText and DTFoundation remain under
-their BSD 2-Clause licenses. See `THIRD_PARTY_NOTICES.md` for complete notices
-and provenance; nothing in this file relicenses those components.

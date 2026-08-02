@@ -10,7 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
                            contentURL:(nullable NSURL *)contentURL
                          PDFPageIndex:(NSUInteger)PDFPageIndex
               estimatedCharacterCount:(NSUInteger)estimatedCharacterCount
-                         nestingLevel:(NSUInteger)nestingLevel;
+                         nestingLevel:(NSUInteger)nestingLevel
+    __attribute__((objc_method_family(init)));
 
 @end
 
