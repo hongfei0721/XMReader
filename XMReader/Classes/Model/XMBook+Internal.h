@@ -14,7 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
                              coverURL:(nullable NSURL *)coverURL
                              chapters:(NSArray<XMChapter *> *)chapters
                              metadata:(NSDictionary<NSString *, NSString *> *)metadata
-                            pageCount:(NSUInteger)pageCount;
+                            pageCount:(NSUInteger)pageCount
+    __attribute__((objc_method_family(init)));
 
 @end
 
