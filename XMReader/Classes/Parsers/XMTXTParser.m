@@ -138,9 +138,15 @@ static NSString *XMTXTHTMLBody(NSString *content, NSString *title) {
     NSString *bookTitle = XMReaderLimitedString(
         sourceURL.lastPathComponent.stringByDeletingPathExtension ?: @"Untitled", 1024);
 
+    // Requiring whitespace before an optional title prevents short prose such
+    // as “第一章正文” from being mistaken for another chapter heading.
     NSString *pattern =
-        @"(?mi)^[\\t ]{0,4}(?:第[0-9０-９零〇一二三四五六七八九十百千万两]{1,16}"
-         "(?:章|节|回|卷|部|篇)|chapter[\\t ]+[0-9ivxlcdm]+|序章|楔子|前言|后记)[^\\n]*";
+        @"(?mi)^[\\t ]{0,4}(?:"
+         "第[0-9０-９零〇一二三四五六七八九十百千万两]{1,16}(?:章|节|回|卷|部|篇)"
+             "(?:[\\t 　]+[^\\n]*)?"
+         "|chapter[\\t ]+[0-9ivxlcdm]+(?:[\\t ]+[^\\n]*)?"
+         "|(?:序章|楔子|前言|后记)(?:[\\t 　]+[^\\n]*)?"
+         ")[\\t ]*$";
     NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:pattern
                                                                                  options:0
                                                                                    error:nil];
