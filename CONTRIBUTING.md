@@ -21,7 +21,7 @@ Run the portable validation on any system with Python 3 and a C99 compiler:
 On macOS with Xcode and CocoaPods, run:
 
 ```bash
-pod lib lint XMReader.podspec --test-specs=Tests
+pod lib lint XMReader.podspec --no-subspecs --test-specs=Tests
 pod lib lint XMReader.podspec --subspec=Core --skip-tests
 pod install --project-directory=Example
 xcodebuild build \
