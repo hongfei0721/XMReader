@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a reproducible parser, rendering, or integration problem.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve XMReader. Do not attach copyrighted books, personal documents, credentials, or DRM-protected files.
+  - type: input
+    id: version
+    attributes:
+      label: XMReader version
+      description: CocoaPods version, tag, or commit SHA.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Document format
+      options:
+        - EPUB
+        - TXT
+        - DOCX
+        - PDF
+        - MOBI / AZW3
+        - Not format-specific
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Xcode, iOS, device or Simulator, and host language versions.
+      placeholder: Xcode 18, iOS 18 Simulator, Objective-C host app
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Install ...
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Minimal sample or sanitized fixture
+      description: Link to a minimal project or a document you created and have permission to share. Remove personal and copyrighted content.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      render: shell
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: The sample does not contain secrets, personal data, copyrighted books, or DRM-protected content.
+          required: true
