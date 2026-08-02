@@ -128,7 +128,7 @@ Demo 提供系统文件选择器，可直接导入六类格式。
 
 ```bash
 # macOS + Xcode：lint podspec，并构建/运行 Tests test_spec
-pod lib lint XMReader.podspec --test-specs=Tests
+pod lib lint XMReader.podspec --no-subspecs --test-specs=Tests
 
 # 不包含 LGPL libmobi 的 Core-only 集成检查
 pod lib lint XMReader.podspec --subspec=Core --skip-tests
