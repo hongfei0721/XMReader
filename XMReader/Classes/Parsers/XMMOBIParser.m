@@ -259,7 +259,7 @@ static BOOL XMMOBIWritePart(MOBIPart *part,
                             NSURL **writtenURL,
                             NSError **error) {
     MOBIFileMeta metadata = mobi_get_filemeta_by_type(part->type);
-    NSString *extension = metadata.extension
+    NSString *extension = metadata.extension[0] != '\0'
         ? [NSString stringWithUTF8String:metadata.extension] : nil;
     extension = extension ?: @"bin";
     if (extension.length == 0) extension = @"bin";
